@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 import app.core.models_registry  # noqa: F401 - register ORM models
+from app.assets.router import assets_router, events_router, ingest_router
 from app.auth.router import router as auth_router
 from app.auth.service import LoginRateLimiter, ensure_admin_user
 from app.brands.router import router as brands_router
@@ -19,6 +20,8 @@ from app.core.db import create_db_engine, create_session_maker
 from app.core.deps import DBSession, PostizClientDep
 from app.core.errors import UpstreamUnavailableError, register_exception_handlers
 from app.core.logging import RequestIdMiddleware, configure_logging
+from app.integrations.claude import ClaudeClient
+from app.integrations.drive import DriveGateway, GoogleDriveClient
 from app.integrations.postiz import PostizClient, PostizError
 
 logger = structlog.get_logger(__name__)
@@ -85,6 +88,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     postiz_client: PostizClient | None = None,
+    drive_client: DriveGateway | None = None,
+    claude_client: ClaudeClient | None = None,
 ) -> FastAPI:
     """FastAPI application factory with lifespan-managed resources."""
     cfg = settings or get_settings()
@@ -97,22 +102,33 @@ def create_app(
         engine = create_db_engine(cfg.database_url)
         session_maker = create_session_maker(engine)
         owned_postiz = postiz_client is None
+        owned_claude = claude_client is None
+
         active_postiz = postiz_client or PostizClient(
             base_url=cfg.postiz_base_url,
             api_key=cfg.postiz_api_key.get_secret_value(),
             create_post_max_per_hour=cfg.postiz_create_post_max_per_hour,
+        )
+        active_drive: DriveGateway = drive_client or GoogleDriveClient(
+            credentials_file=cfg.google_credentials_file,
+            max_media_bytes=cfg.max_media_bytes,
+        )
+        active_claude = claude_client or ClaudeClient(
+            api_key=cfg.anthropic_api_key.get_secret_value(),
+            model=cfg.claude_model,
         )
 
         app.state.settings = cfg
         app.state.engine = engine
         app.state.session_maker = session_maker
         app.state.postiz_client = active_postiz
+        app.state.drive_client = active_drive
+        app.state.claude_client = active_claude
         app.state.login_rate_limiter = LoginRateLimiter(
             max_attempts=cfg.login_rate_limit_per_minute,
             window_seconds=60.0,
         )
 
-        # Ensure initial admin user exists when migrations have been applied
         try:
             async with session_maker() as session:
                 await ensure_admin_user(
@@ -130,6 +146,8 @@ def create_app(
         try:
             yield
         finally:
+            if owned_claude:
+                await active_claude.aclose()
             if owned_postiz:
                 await active_postiz.aclose()
             await engine.dispose()
@@ -159,6 +177,9 @@ def create_app(
     api_router.include_router(_build_system_router())
     api_router.include_router(auth_router)
     api_router.include_router(brands_router)
+    api_router.include_router(assets_router)
+    api_router.include_router(ingest_router)
+    api_router.include_router(events_router)
     fastapi_app.include_router(api_router)
 
     return fastapi_app

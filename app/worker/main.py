@@ -13,7 +13,11 @@ from app.assets.state import AssetStatus
 from app.core.config import Settings, get_settings
 from app.core.db import create_db_engine, create_session_maker
 from app.core.logging import configure_logging
+from app.integrations.claude import ClaudeClient
+from app.integrations.drive import GoogleDriveClient
 from app.integrations.postiz import PostizClient
+from app.worker.jobs.ingest import run_ingest_cycle
+from app.worker.jobs.process import run_process_cycle
 
 logger = structlog.get_logger(__name__)
 
@@ -46,10 +50,40 @@ async def run_worker(settings: Settings | None = None) -> None:
         api_key=cfg.postiz_api_key.get_secret_value(),
         create_post_max_per_hour=cfg.postiz_create_post_max_per_hour,
     )
+    drive_client = GoogleDriveClient(
+        credentials_file=cfg.google_credentials_file,
+        max_media_bytes=cfg.max_media_bytes,
+    )
+    claude_client = ClaudeClient(
+        api_key=cfg.anthropic_api_key.get_secret_value(),
+        model=cfg.claude_model,
+    )
 
     scheduler = AsyncIOScheduler(timezone="UTC")
-    stop_event = asyncio.Event()
+    scheduler.add_job(
+        run_ingest_cycle,
+        "interval",
+        seconds=cfg.drive_poll_seconds,
+        kwargs={"session_maker": session_maker, "drive": drive_client},
+        id="ingest",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        run_process_cycle,
+        "interval",
+        seconds=30,
+        kwargs={
+            "session_maker": session_maker,
+            "drive": drive_client,
+            "claude": claude_client,
+        },
+        id="process",
+        max_instances=1,
+        coalesce=True,
+    )
 
+    stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
@@ -65,11 +99,11 @@ async def run_worker(settings: Settings | None = None) -> None:
         await stop_event.wait()
     finally:
         scheduler.shutdown(wait=True)
+        await claude_client.aclose()
         await postiz_client.aclose()
         await engine.dispose()
         released = await release_inflight_assets(cfg.database_url)
         await logger.ainfo("sidecar_worker_stopped", released_rows=released)
-        _ = session_maker
 
 
 def main() -> None:
