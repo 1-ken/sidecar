@@ -27,6 +27,9 @@ services:
       - "${SIDECAR_API_PORT:-8000}:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - postiz-shared-net
     depends_on:
       sidecar-db:
         condition: service_healthy
@@ -46,6 +49,9 @@ services:
       - .env
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - postiz-shared-net
     depends_on:
       sidecar-db:
         condition: service_healthy
@@ -55,3 +61,8 @@ services:
 
 volumes:
   sidecar-pgdata:
+
+networks:
+  postiz-shared-net:
+    external: true
+    name: postiz-shared-net
