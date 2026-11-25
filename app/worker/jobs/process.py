@@ -27,6 +27,11 @@ from app.core.config import Settings
 from app.core.security import create_approval_action_token
 from app.integrations.claude import ClaudeGateway, ClaudeIntegrationError
 from app.integrations.drive import DriveError, DriveGateway
+from app.integrations.media import (
+    FfmpegFrameExtractor,
+    MediaProcessingError,
+    VideoFrameExtractor,
+)
 from app.integrations.postiz import (
     FacebookSettings,
     InstagramSettings,
@@ -634,6 +639,7 @@ async def process_claimed_asset(
     postiz: PostizClient | None = None,
     notifier: Notifier | None = None,
     settings: Settings | None = None,
+    frame_extractor: VideoFrameExtractor | None = None,
 ) -> None:
     """Run analysis + Postiz media upload + Drive move, followed by captioning & handoff."""
     if claimed_stage == AssetStatus.ANALYZING or (postiz is not None):
@@ -657,15 +663,24 @@ async def process_claimed_asset(
 
                     if needs_analysis:
                         if asset.media_type == MediaType.VIDEO.value:
-                            raise ClaudeIntegrationError(
-                                "Video frame extraction will be enabled in Milestone 7"
+                            extractor = frame_extractor or FfmpegFrameExtractor()
+                            frames_dir = Path(tmp_dir) / "frames"
+                            frame_paths = await extractor.extract_frames(
+                                local_media_path,
+                                frames_dir,
+                                num_frames=5,
                             )
-
-                        result = await claude.analyze_media(
-                            [local_media_path],
-                            mime_type=asset.mime_type,
-                            is_video_frames=False,
-                        )
+                            result = await claude.analyze_media(
+                                frame_paths,
+                                mime_type="image/jpeg",
+                                is_video_frames=True,
+                            )
+                        else:
+                            result = await claude.analyze_media(
+                                [local_media_path],
+                                mime_type=asset.mime_type,
+                                is_video_frames=False,
+                            )
 
                         async with session_maker() as session:
                             db_asset = (
@@ -740,7 +755,13 @@ async def process_claimed_asset(
                             )
                             await session.commit()
 
-            except (DriveError, ClaudeIntegrationError, PostizError, Exception) as exc:
+            except (
+                DriveError,
+                ClaudeIntegrationError,
+                MediaProcessingError,
+                PostizError,
+                Exception,
+            ) as exc:
                 await logger.aerror(
                     "asset_analysis_or_upload_failed",
                     asset_id=str(asset_id),
@@ -785,6 +806,7 @@ async def run_process_cycle(
     postiz: PostizClient | None = None,
     notifier: Notifier | None = None,
     settings: Settings | None = None,
+    frame_extractor: VideoFrameExtractor | None = None,
     max_items: int = 10,
 ) -> int:
     """Claim and process up to max_items ingested or captioning assets."""
@@ -803,6 +825,7 @@ async def run_process_cycle(
             postiz=postiz,
             notifier=notifier,
             settings=settings,
+            frame_extractor=frame_extractor,
         )
         processed += 1
     return processed

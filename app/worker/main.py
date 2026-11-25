@@ -16,10 +16,12 @@ from app.core.db import create_db_engine, create_session_maker
 from app.core.logging import configure_logging
 from app.integrations.claude import ClaudeClient
 from app.integrations.drive import GoogleDriveClient
+from app.integrations.media import FfmpegFrameExtractor
 from app.integrations.postiz import PostizClient
 from app.worker.jobs.ingest import run_ingest_cycle
 from app.worker.jobs.process import run_process_cycle
 from app.worker.jobs.submit import run_submit_cycle
+from app.worker.jobs.sync import run_sync_cycle
 
 logger = structlog.get_logger(__name__)
 
@@ -61,6 +63,7 @@ async def run_worker(settings: Settings | None = None) -> None:
         model=cfg.claude_model,
     )
     notifier = build_notifier(cfg)
+    frame_extractor = FfmpegFrameExtractor()
 
     scheduler = AsyncIOScheduler(timezone="UTC")
     scheduler.add_job(
@@ -83,6 +86,7 @@ async def run_worker(settings: Settings | None = None) -> None:
             "postiz": postiz_client,
             "notifier": notifier,
             "settings": cfg,
+            "frame_extractor": frame_extractor,
         },
         id="process",
         max_instances=1,
@@ -97,6 +101,18 @@ async def run_worker(settings: Settings | None = None) -> None:
             "postiz": postiz_client,
         },
         id="submit",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        run_sync_cycle,
+        "interval",
+        minutes=15,
+        kwargs={
+            "session_maker": session_maker,
+            "postiz": postiz_client,
+        },
+        id="sync",
         max_instances=1,
         coalesce=True,
     )
