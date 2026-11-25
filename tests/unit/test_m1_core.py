@@ -89,6 +89,29 @@ def test_settings_fail_fast_on_short_jwt_secret() -> None:
         )
 
 
+def test_uvicorn_entrypoint_attr_resolves_to_fastapi_instance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    from fastapi import FastAPI
+
+    import app.main as main_mod
+    from app.core.config import get_settings
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://app:pw@localhost:5432/db")
+    monkeypatch.setenv("JWT_SECRET", "a-very-long-jwt-secret-for-unit-testing-32")
+    monkeypatch.setenv("ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-password")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("POSTIZ_API_KEY", "postiz-test")
+    get_settings.cache_clear()
+    main_mod.__dict__.pop("app", None)
+    reloaded = importlib.reload(main_mod)
+    assert isinstance(reloaded.app, FastAPI)
+    get_settings.cache_clear()
+
+
 @respx.mock
 async def test_postiz_client_headers_error_mapping_and_rate_limit() -> None:
     base = "http://postiz.test/api/public/v1"

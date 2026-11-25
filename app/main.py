@@ -10,13 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import text
 
-import app.core.models_registry  # noqa: F401 - register ORM models
 from app.approvals.notifier import Notifier, build_notifier
 from app.approvals.router import approvals_router
 from app.assets.router import assets_router, events_router, ingest_router
 from app.auth.router import router as auth_router
 from app.auth.service import LoginRateLimiter, ensure_admin_user
 from app.brands.router import router as brands_router
+from app.core import models_registry as _models_registry  # noqa: F401 - register ORM models
 from app.core.config import Settings, get_settings
 from app.core.db import create_db_engine, create_session_maker
 from app.core.deps import DBSession, PostizClientDep
