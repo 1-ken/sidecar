@@ -1,0 +1,94 @@
+[project]
+name = "postiz-sidecar"
+version = "0.1.0"
+description = "FastAPI sidecar + worker: Google Drive -> Claude captions -> approval -> Postiz"
+readme = "postiz-sidecar-spec.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alembic>=1.14.0",
+    "anthropic>=0.49.0",
+    "apscheduler>=3.10.4,<4.0.0",
+    "argon2-cffi>=23.1.0",
+    "email-validator>=2.2.0",
+    "fastapi>=0.115.0",
+    "google-api-python-client>=2.150.0",
+    "google-auth>=2.35.0",
+    "httpx>=0.28.0",
+    "psycopg[binary]>=3.2.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "pyjwt>=2.10.0",
+    "python-multipart>=0.0.18",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "structlog>=24.4.0",
+    "tenacity>=9.0.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14.0",
+    "pre-commit>=4.0.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.0.0",
+    "respx>=0.22.0",
+    "ruff>=0.9.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "S108", "S603", "S607"]
+"alembic/**/*.py" = ["INP001"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "apscheduler.*",
+    "googleapiclient.*",
+    "google.oauth2.*",
+    "google.auth.*",
+    "alembic.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = [
+    "ignore::DeprecationWarning:apscheduler.*",
+]
+
+[tool.coverage.run]
+source = ["app"]
+omit = [
+    "app/scripts/*",
+    "app/worker/main.py",
+]

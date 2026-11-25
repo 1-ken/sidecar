@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from typing import Annotated
+
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.auth.models import User
+from app.auth.service import LoginRateLimiter, get_user_by_id
+from app.core.config import Settings, get_settings
+from app.core.errors import AuthenticationError
+from app.core.pagination import PageParams, get_page_params
+from app.core.security import constant_time_equals, decode_access_token
+from app.integrations.postiz import PostizClient
+
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
+    session_maker: async_sessionmaker[AsyncSession] = request.app.state.session_maker
+    async with session_maker() as session:
+        yield session
+
+
+def get_postiz_client(request: Request) -> PostizClient:
+    client: PostizClient = request.app.state.postiz_client
+    return client
+
+
+def get_login_rate_limiter(request: Request) -> LoginRateLimiter:
+    limiter: LoginRateLimiter = request.app.state.login_rate_limiter
+    return limiter
+
+
+async def get_current_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> User:
+    if credentials is None or not credentials.credentials:
+        raise AuthenticationError("Missing bearer authorization credentials")
+
+    raw_token = credentials.credentials.strip()
+
+    # Optional static API key support per spec §3
+    if settings.static_api_key is not None:
+        configured_key = settings.static_api_key.get_secret_value()
+        if configured_key and constant_time_equals(raw_token, configured_key):
+            # Return synthetic active admin principal
+            return User(
+                id=uuid.UUID(int=0),
+                email=str(settings.admin_email),
+                password_hash="static-api-key",  # noqa: S106
+                is_active=True,
+            )
+
+    subject = decode_access_token(
+        token=raw_token,
+        secret=settings.jwt_secret.get_secret_value(),
+    )
+    try:
+        user_id = uuid.UUID(subject)
+    except ValueError as exc:
+        raise AuthenticationError("Malformed user subject in token") from exc
+
+    user = await get_user_by_id(session, user_id)
+    if user is None or not user.is_active:
+        raise AuthenticationError("Authenticated user no longer active")
+    return user
+
+
+DBSession = Annotated[AsyncSession, Depends(get_db_session)]
+CurrentSettings = Annotated[Settings, Depends(get_settings)]
+CurrentUser = Annotated[User, Depends(get_current_user)]
+PostizClientDep = Annotated[PostizClient, Depends(get_postiz_client)]
+LoginLimiterDep = Annotated[LoginRateLimiter, Depends(get_login_rate_limiter)]
+PageParamsDep = Annotated[PageParams, Depends(get_page_params)]

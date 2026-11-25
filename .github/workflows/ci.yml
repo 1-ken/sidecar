@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: app
+          POSTGRES_PASSWORD: changeme
+          POSTGRES_DB: sidecar_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U app -d sidecar_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Lint (ruff + mypy --strict)
+        run: |
+          uv run ruff check app tests
+          uv run ruff format --check app tests
+          uv run mypy --strict app tests
+
+      - name: Run tests
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://app:changeme@localhost:5433/sidecar_test
+        run: uv run pytest --cov=app --cov-report=term-missing -v

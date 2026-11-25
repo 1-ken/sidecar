@@ -1,0 +1,1 @@
+"""Postiz FastAPI Sidecar package."""
