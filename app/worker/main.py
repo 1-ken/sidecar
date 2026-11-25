@@ -8,6 +8,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import update
 
 import app.core.models_registry  # noqa: F401
+from app.approvals.notifier import build_notifier
 from app.assets.models import Asset
 from app.assets.state import AssetStatus
 from app.core.config import Settings, get_settings
@@ -58,6 +59,7 @@ async def run_worker(settings: Settings | None = None) -> None:
         api_key=cfg.anthropic_api_key.get_secret_value(),
         model=cfg.claude_model,
     )
+    notifier = build_notifier(cfg)
 
     scheduler = AsyncIOScheduler(timezone="UTC")
     scheduler.add_job(
@@ -77,6 +79,9 @@ async def run_worker(settings: Settings | None = None) -> None:
             "session_maker": session_maker,
             "drive": drive_client,
             "claude": claude_client,
+            "postiz": postiz_client,
+            "notifier": notifier,
+            "settings": cfg,
         },
         id="process",
         max_instances=1,

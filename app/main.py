@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 import app.core.models_registry  # noqa: F401 - register ORM models
+from app.approvals.notifier import Notifier, build_notifier
 from app.assets.router import assets_router, events_router, ingest_router
 from app.auth.router import router as auth_router
 from app.auth.service import LoginRateLimiter, ensure_admin_user
@@ -90,6 +91,7 @@ def create_app(
     postiz_client: PostizClient | None = None,
     drive_client: DriveGateway | None = None,
     claude_client: ClaudeGateway | None = None,
+    notifier: Notifier | None = None,
 ) -> FastAPI:
     """FastAPI application factory with lifespan-managed resources."""
     cfg = settings or get_settings()
@@ -117,6 +119,7 @@ def create_app(
             api_key=cfg.anthropic_api_key.get_secret_value(),
             model=cfg.claude_model,
         )
+        active_notifier: Notifier = notifier or build_notifier(cfg)
 
         app.state.settings = cfg
         app.state.engine = engine
@@ -124,6 +127,7 @@ def create_app(
         app.state.postiz_client = active_postiz
         app.state.drive_client = active_drive
         app.state.claude_client = active_claude
+        app.state.notifier = active_notifier
         app.state.login_rate_limiter = LoginRateLimiter(
             max_attempts=cfg.login_rate_limit_per_minute,
             window_seconds=60.0,

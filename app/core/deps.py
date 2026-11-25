@@ -8,6 +8,7 @@ from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.approvals.notifier import Notifier
 from app.auth.models import User
 from app.auth.service import LoginRateLimiter, get_user_by_id
 from app.core.config import Settings, get_settings
@@ -40,6 +41,11 @@ def get_drive_client(request: Request) -> DriveGateway:
 def get_claude_client(request: Request) -> ClaudeGateway:
     client: ClaudeGateway = request.app.state.claude_client
     return client
+
+
+def get_notifier(request: Request) -> Notifier:
+    notifier: Notifier = request.app.state.notifier
+    return notifier
 
 
 def get_login_rate_limiter(request: Request) -> LoginRateLimiter:
@@ -90,5 +96,6 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 PostizClientDep = Annotated[PostizClient, Depends(get_postiz_client)]
 DriveClientDep = Annotated[DriveGateway, Depends(get_drive_client)]
 ClaudeClientDep = Annotated[ClaudeGateway, Depends(get_claude_client)]
+NotifierDep = Annotated[Notifier, Depends(get_notifier)]
 LoginLimiterDep = Annotated[LoginRateLimiter, Depends(get_login_rate_limiter)]
 PageParamsDep = Annotated[PageParams, Depends(get_page_params)]

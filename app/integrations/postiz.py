@@ -6,7 +6,7 @@ import time
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, BinaryIO, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -237,6 +237,10 @@ def _is_non_ambiguous_transient(exc: BaseException) -> bool:
     )
 
 
+def _open_binary_file(path: Path) -> BinaryIO:
+    return path.open("rb")
+
+
 def format_postiz_utc(dt: datetime) -> str:
     """Format a datetime as UTC ISO 8601 string accepted by class-validator @IsDateString()."""
     utc_dt = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
@@ -366,9 +370,12 @@ class PostizClient:
         detected_mime = (
             mime_type or mimetypes.guess_type(upload_name)[0] or "application/octet-stream"
         )
-        with file_path.open("rb") as handle:
+        handle = await asyncio.to_thread(_open_binary_file, file_path)
+        try:
             files = {"file": (upload_name, handle, detected_mime)}
             response = await self._request("POST", "/upload", files=files)
+        finally:
+            await asyncio.to_thread(handle.close)
         return PostizUploadedMedia.model_validate(response.json())
 
     @retry(

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import tempfile
 import uuid
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.approvals.notifier import ApprovalLinks, Notifier
 from app.assets.intent import AssetIntent
 from app.assets.models import Asset, Caption, JobEvent
 from app.assets.state import (
@@ -19,15 +21,39 @@ from app.assets.state import (
     assert_transition,
 )
 from app.assets.validation import validate_caption_pair
-from app.brands.models import Brand
+from app.brands.models import Brand, BrandChannel
 from app.brands.schemas import BrandGuide
+from app.core.config import Settings
+from app.core.security import create_approval_action_token
 from app.integrations.claude import ClaudeGateway, ClaudeIntegrationError
 from app.integrations.drive import DriveError, DriveGateway
+from app.integrations.postiz import (
+    FacebookSettings,
+    InstagramSettings,
+    PostizClient,
+    PostizError,
+    PostizMediaRef,
+    PostizRateLimitError,
+)
 
 logger = structlog.get_logger(__name__)
 
 # Spec §7.2: On post-generation check failure, regenerate up to 2 times (3 total attempts)
 MAX_CAPTION_VALIDATION_ATTEMPTS = 3
+
+
+def resolve_target_post_datetime(intent: AssetIntent) -> datetime:
+    """Resolve target UTC timestamp for Postiz CreatePostDto.date (always required)."""
+    now_utc = datetime.now(UTC)
+    if intent.target_date:
+        try:
+            parsed_day = date.fromisoformat(intent.target_date)
+            candidate = datetime.combine(parsed_day, time(hour=9, minute=0), tzinfo=UTC)
+            if candidate > now_utc:
+                return candidate
+        except ValueError:
+            pass
+    return (now_utc + timedelta(hours=1)).replace(second=0, microsecond=0)
 
 
 async def claim_next_asset_for_processing(
@@ -66,16 +92,318 @@ async def claim_next_asset_for_processing(
         return asset.id, AssetStatus.CAPTIONING
 
 
+async def _handoff_postiz_drafts(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    asset_id: uuid.UUID,
+    version: int,
+    postiz: PostizClient,
+    notifier: Notifier | None,
+    settings: Settings,
+) -> bool:
+    """
+    Create one Postiz draft per active mapped brand channel (`type='draft'`),
+    record `postiz_post_id`, transition asset to `submitted`, and notify team.
+    """
+    async with session_maker() as session:
+        asset = (await session.execute(select(Asset).where(Asset.id == asset_id))).scalar_one()
+        brand = (
+            await session.execute(select(Brand).where(Brand.id == asset.brand_id))
+        ).scalar_one()
+        channels = (
+            (
+                await session.execute(
+                    select(BrandChannel).where(
+                        BrandChannel.brand_id == brand.id,
+                        BrandChannel.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        captions = (
+            (
+                await session.execute(
+                    select(Caption).where(
+                        Caption.asset_id == asset.id,
+                        Caption.version == version,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    if not channels:
+        async with session_maker() as session:
+            db_asset = (
+                await session.execute(select(Asset).where(Asset.id == asset_id))
+            ).scalar_one()
+            db_asset.status = assert_transition(db_asset.status, AssetStatus.FAILED).value
+            db_asset.error = f"No active Postiz channels mapped for brand '{brand.slug}'"
+            session.add(
+                JobEvent(
+                    kind="asset.failed",
+                    ref_id=db_asset.id,
+                    level=EventLevel.ERROR.value,
+                    message=db_asset.error,
+                    payload={"stage": "postiz_draft_handoff"},
+                )
+            )
+            await session.commit()
+        return False
+
+    if not asset.postiz_media or "id" not in asset.postiz_media or "path" not in asset.postiz_media:
+        async with session_maker() as session:
+            db_asset = (
+                await session.execute(select(Asset).where(Asset.id == asset_id))
+            ).scalar_one()
+            db_asset.status = assert_transition(db_asset.status, AssetStatus.FAILED).value
+            db_asset.error = "Asset missing uploaded Postiz media reference"
+            await session.commit()
+        return False
+
+    media_ref = PostizMediaRef(
+        id=str(asset.postiz_media["id"]),
+        path=str(asset.postiz_media["path"]),
+    )
+    intent = AssetIntent.model_validate(asset.intent or {})
+    target_dt = resolve_target_post_datetime(intent)
+    caption_by_platform = {c.platform: c for c in captions}
+
+    # Discover exact Instagram identifier ('instagram' vs 'instagram-standalone') if available
+    ig_discriminator: str = "instagram"
+    try:
+        integrations = await postiz.list_integrations()
+        by_int_id = {item.id: item.identifier for item in integrations}
+    except PostizError:
+        by_int_id = {}
+
+    for ch in channels:
+        cap = caption_by_platform.get(ch.platform)
+        if cap is None:
+            continue
+        if cap.postiz_post_id:
+            # Already created on an earlier partial attempt -> idempotent skip
+            continue
+
+        provider_settings: FacebookSettings | InstagramSettings
+        if ch.platform == Platform.FACEBOOK.value:
+            provider_settings = FacebookSettings(
+                title=asset.filename if asset.media_type == MediaType.VIDEO.value else None
+            )
+        else:
+            raw_ident = by_int_id.get(ch.postiz_integration_id, ig_discriminator)
+            ig_type = "instagram-standalone" if raw_ident == "instagram-standalone" else "instagram"
+            provider_settings = InstagramSettings(
+                type_discriminator=ig_type,
+                post_type="post",
+            )
+
+        try:
+            created_post_id = await postiz.create_single_platform_post(
+                post_type="draft",
+                target_date=target_dt,
+                integration_id=ch.postiz_integration_id,
+                content=cap.text,
+                media=[media_ref],
+                settings=provider_settings,
+            )
+        except PostizRateLimitError as exc:
+            async with session_maker() as session:
+                session.add(
+                    JobEvent(
+                        kind="postiz.throttled",
+                        ref_id=asset_id,
+                        level=EventLevel.WARNING.value,
+                        message=f"Postiz rate limit throttled draft creation: {exc}",
+                        payload={
+                            "platform": ch.platform,
+                            "retry_after_seconds": exc.retry_after_seconds,
+                            "source": exc.source,
+                        },
+                    )
+                )
+                await session.commit()
+            return False
+        except PostizError as exc:
+            async with session_maker() as session:
+                db_asset = (
+                    await session.execute(select(Asset).where(Asset.id == asset_id))
+                ).scalar_one()
+                db_cap = (
+                    await session.execute(select(Caption).where(Caption.id == cap.id))
+                ).scalar_one()
+                db_cap.status = CaptionStatus.FAILED.value
+                db_cap.error = str(exc)
+                db_asset.status = assert_transition(db_asset.status, AssetStatus.FAILED).value
+                db_asset.error = f"Postiz draft creation failed ({ch.platform}): {exc}"
+                session.add(
+                    JobEvent(
+                        kind="asset.failed",
+                        ref_id=db_asset.id,
+                        level=EventLevel.ERROR.value,
+                        message=db_asset.error,
+                        payload={"platform": ch.platform, "stage": "postiz_draft"},
+                    )
+                )
+                await session.commit()
+            return False
+
+        async with session_maker() as session:
+            db_cap = (
+                await session.execute(select(Caption).where(Caption.id == cap.id))
+            ).scalar_one()
+            db_cap.postiz_post_id = created_post_id
+            db_cap.status = CaptionStatus.SUBMITTED.value
+            db_cap.scheduled_for = target_dt
+            session.add(
+                JobEvent(
+                    kind="postiz.draft_created",
+                    ref_id=asset_id,
+                    level=EventLevel.INFO.value,
+                    message=f"Created Postiz {ch.platform} draft '{created_post_id}'",
+                    payload={
+                        "platform": ch.platform,
+                        "postiz_post_id": created_post_id,
+                        "integration_id": ch.postiz_integration_id,
+                    },
+                )
+            )
+            await session.commit()
+
+    async with session_maker() as session:
+        db_asset = (await session.execute(select(Asset).where(Asset.id == asset_id))).scalar_one()
+        db_brand = (
+            await session.execute(select(Brand).where(Brand.id == db_asset.brand_id))
+        ).scalar_one()
+        latest_caps = (
+            (
+                await session.execute(
+                    select(Caption)
+                    .where(Caption.asset_id == asset_id, Caption.version == version)
+                    .order_by(Caption.platform.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        db_asset.status = assert_transition(db_asset.status, AssetStatus.SUBMITTED).value
+        db_asset.error = None
+
+        if notifier is not None:
+            sent_live = await notifier.send(
+                brand=db_brand,
+                asset=db_asset,
+                captions=latest_caps,
+                links=ApprovalLinks(postiz_ui_url=settings.postiz_ui_url),
+                mode="postiz_draft",
+            )
+            session.add(
+                JobEvent(
+                    kind="notification.sent",
+                    ref_id=db_asset.id,
+                    level=EventLevel.INFO.value,
+                    message=f"Notified team of Postiz drafts for '{db_asset.filename}'",
+                    payload={
+                        "mode": "postiz_draft",
+                        "smtp_delivered": sent_live,
+                        "postiz_ui_url": settings.postiz_ui_url,
+                    },
+                )
+            )
+        await session.commit()
+
+    return True
+
+
+async def _notify_sidecar_pending_approval(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    asset_id: uuid.UUID,
+    version: int,
+    notifier: Notifier | None,
+    settings: Settings | None,
+) -> None:
+    if notifier is None or settings is None:
+        return
+
+    approve_tok, approve_jti = create_approval_action_token(
+        asset_id=asset_id,
+        action="approve",
+        secret=settings.jwt_secret.get_secret_value(),
+        expires_hours=settings.approval_link_hours,
+    )
+    reject_tok, reject_jti = create_approval_action_token(
+        asset_id=asset_id,
+        action="reject",
+        secret=settings.jwt_secret.get_secret_value(),
+        expires_hours=settings.approval_link_hours,
+    )
+    base_action_url = f"{settings.app_base_url.rstrip('/')}{settings.api_prefix}/approvals/action"
+    links = ApprovalLinks(
+        postiz_ui_url=settings.postiz_ui_url,
+        approve_url=f"{base_action_url}?token={approve_tok}",
+        reject_url=f"{base_action_url}?token={reject_tok}",
+    )
+
+    async with session_maker() as session:
+        db_asset = (await session.execute(select(Asset).where(Asset.id == asset_id))).scalar_one()
+        db_brand = (
+            await session.execute(select(Brand).where(Brand.id == db_asset.brand_id))
+        ).scalar_one()
+        latest_caps = (
+            (
+                await session.execute(
+                    select(Caption)
+                    .where(Caption.asset_id == asset_id, Caption.version == version)
+                    .order_by(Caption.platform.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        sent_live = await notifier.send(
+            brand=db_brand,
+            asset=db_asset,
+            captions=latest_caps,
+            links=links,
+            mode="sidecar",
+        )
+        session.add(
+            JobEvent(
+                kind="notification.sent",
+                ref_id=db_asset.id,
+                level=EventLevel.INFO.value,
+                message=f"Sent sidecar approval links for '{db_asset.filename}'",
+                payload={
+                    "mode": "sidecar",
+                    "smtp_delivered": sent_live,
+                    "approve_jti": approve_jti,
+                    "reject_jti": reject_jti,
+                },
+            )
+        )
+        await session.commit()
+
+
 async def generate_and_store_captions_for_asset(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     asset_id: uuid.UUID,
     claude: ClaudeGateway,
+    postiz: PostizClient | None = None,
+    notifier: Notifier | None = None,
+    settings: Settings | None = None,
 ) -> bool:
     """
     Generate FB + IG captions using brand guide + prompt caching + structured output,
     enforcing deterministic guardrails with up to 2 regenerations on failure.
-    Returns True if captions succeeded and transitioned to pending_approval.
+    In `postiz_draft` mode (when postiz + settings are provided), creates Postiz drafts
+    and notifies team; otherwise transitions to `pending_approval`.
     """
     async with session_maker() as session:
         stmt = select(Asset).where(Asset.id == asset_id).with_for_update(skip_locked=True)
@@ -91,6 +419,40 @@ async def generate_and_store_captions_for_asset(
         brand = (
             await session.execute(select(Brand).where(Brand.id == asset.brand_id))
         ).scalar_one()
+        existing_for_max = (
+            (
+                await session.execute(
+                    select(Caption)
+                    .where(Caption.asset_id == asset.id)
+                    .order_by(Caption.version.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        # Idempotent resume if drafts already generated on a throttled postiz_draft run
+        if (
+            existing_for_max
+            and settings is not None
+            and settings.approval_mode == "postiz_draft"
+            and postiz is not None
+            and any(
+                c.postiz_post_id is None and c.status == CaptionStatus.DRAFT.value
+                for c in existing_for_max
+            )
+            and any(c.postiz_post_id is not None for c in existing_for_max)
+        ):
+            resume_ver = existing_for_max[0].version
+            return await _handoff_postiz_drafts(
+                session_maker,
+                asset_id=asset_id,
+                version=resume_ver,
+                postiz=postiz,
+                notifier=notifier,
+                settings=settings,
+            )
+
         max_ver_raw = (
             await session.execute(
                 select(func.max(Caption.version)).where(Caption.asset_id == asset.id)
@@ -134,6 +496,11 @@ async def generate_and_store_captions_for_asset(
                 guide=guide,
             )
             if not current_violations:
+                use_postiz_draft = (
+                    settings is not None
+                    and settings.approval_mode == "postiz_draft"
+                    and postiz is not None
+                )
                 async with session_maker() as session:
                     db_asset = (
                         await session.execute(select(Asset).where(Asset.id == asset_id))
@@ -158,10 +525,11 @@ async def generate_and_store_captions_for_asset(
                         attempts=attempt,
                     )
                     session.add_all([fb_caption, ig_caption])
-                    db_asset.status = assert_transition(
-                        db_asset.status,
-                        AssetStatus.PENDING_APPROVAL,
-                    ).value
+                    if not use_postiz_draft:
+                        db_asset.status = assert_transition(
+                            db_asset.status,
+                            AssetStatus.PENDING_APPROVAL,
+                        ).value
                     db_asset.error = None
                     session.add(
                         JobEvent(
@@ -176,6 +544,24 @@ async def generate_and_store_captions_for_asset(
                         )
                     )
                     await session.commit()
+
+                if use_postiz_draft and postiz is not None and settings is not None:
+                    return await _handoff_postiz_drafts(
+                        session_maker,
+                        asset_id=asset_id,
+                        version=next_version,
+                        postiz=postiz,
+                        notifier=notifier,
+                        settings=settings,
+                    )
+
+                await _notify_sidecar_pending_approval(
+                    session_maker,
+                    asset_id=asset_id,
+                    version=next_version,
+                    notifier=notifier,
+                    settings=settings,
+                )
                 return True
 
             violations = current_violations
@@ -191,7 +577,6 @@ async def generate_and_store_captions_for_asset(
                 )
                 await session.commit()
 
-        # Exhausted initial + 2 regenerations
         joined_errors = "; ".join(violations or ["Unknown caption validation failure"])
         async with session_maker() as session:
             db_asset = (
@@ -244,107 +629,149 @@ async def process_claimed_asset(
     claimed_stage: AssetStatus,
     drive: DriveGateway,
     claude: ClaudeGateway,
+    postiz: PostizClient | None = None,
+    notifier: Notifier | None = None,
+    settings: Settings | None = None,
 ) -> None:
-    """Run analysis + Drive move (if needed) followed by brand caption generation."""
-    if claimed_stage == AssetStatus.ANALYZING:
+    """Run analysis + Postiz media upload + Drive move, followed by captioning & handoff."""
+    if claimed_stage == AssetStatus.ANALYZING or (postiz is not None):
         async with session_maker() as session:
             asset = (await session.execute(select(Asset).where(Asset.id == asset_id))).scalar_one()
             brand = (
                 await session.execute(select(Brand).where(Brand.id == asset.brand_id))
             ).scalar_one()
 
-        try:
-            with tempfile.TemporaryDirectory(prefix="sidecar_media_") as tmp_dir:
-                suffix = Path(asset.filename).suffix or ".bin"
-                local_media_path = Path(tmp_dir) / f"source{suffix}"
+        needs_analysis = not asset.analysis
+        needs_upload = postiz is not None and asset.postiz_media is None
 
-                if not asset.analysis:
-                    await drive.download_to_path(asset.drive_file_id, local_media_path)
+        if claimed_stage == AssetStatus.ANALYZING or needs_analysis or needs_upload:
+            try:
+                with tempfile.TemporaryDirectory(prefix="sidecar_media_") as tmp_dir:
+                    suffix = Path(asset.filename).suffix or ".bin"
+                    local_media_path = Path(tmp_dir) / f"source{suffix}"
 
-                    if asset.media_type == MediaType.VIDEO.value:
-                        raise ClaudeIntegrationError(
-                            "Video frame extraction will be enabled in Milestone 7"
-                        )
+                    if needs_analysis or needs_upload:
+                        await drive.download_to_path(asset.drive_file_id, local_media_path)
 
-                    result = await claude.analyze_media(
-                        [local_media_path],
-                        mime_type=asset.mime_type,
-                        is_video_frames=False,
-                    )
-
-                    async with session_maker() as session:
-                        db_asset = (
-                            await session.execute(select(Asset).where(Asset.id == asset_id))
-                        ).scalar_one()
-                        db_asset.analysis = result.summary
-                        session.add(
-                            JobEvent(
-                                kind="asset.analyzed",
-                                ref_id=db_asset.id,
-                                level=EventLevel.INFO.value,
-                                message=f"Completed Claude vision analysis for '{db_asset.filename}'",
-                                payload={"usage": result.usage.to_dict()},
+                    if needs_analysis:
+                        if asset.media_type == MediaType.VIDEO.value:
+                            raise ClaudeIntegrationError(
+                                "Video frame extraction will be enabled in Milestone 7"
                             )
+
+                        result = await claude.analyze_media(
+                            [local_media_path],
+                            mime_type=asset.mime_type,
+                            is_video_frames=False,
                         )
-                        await session.commit()
 
-                await drive.move_file(
-                    asset.drive_file_id,
-                    from_folder_id=brand.drive_inbox_folder_id,
-                    to_folder_id=brand.drive_processed_folder_id,
+                        async with session_maker() as session:
+                            db_asset = (
+                                await session.execute(select(Asset).where(Asset.id == asset_id))
+                            ).scalar_one()
+                            db_asset.analysis = result.summary
+                            session.add(
+                                JobEvent(
+                                    kind="asset.analyzed",
+                                    ref_id=db_asset.id,
+                                    level=EventLevel.INFO.value,
+                                    message=f"Completed Claude vision analysis for '{db_asset.filename}'",
+                                    payload={"usage": result.usage.to_dict()},
+                                )
+                            )
+                            await session.commit()
+
+                    if needs_upload and postiz is not None:
+                        uploaded = await postiz.upload_file(
+                            local_media_path,
+                            filename=asset.filename,
+                            mime_type=asset.mime_type,
+                        )
+                        media_json = {
+                            "id": uploaded.id,
+                            "path": uploaded.path,
+                            "name": uploaded.name or asset.filename,
+                        }
+                        async with session_maker() as session:
+                            db_asset = (
+                                await session.execute(select(Asset).where(Asset.id == asset_id))
+                            ).scalar_one()
+                            db_asset.postiz_media = media_json
+                            session.add(
+                                JobEvent(
+                                    kind="postiz.media_uploaded",
+                                    ref_id=db_asset.id,
+                                    level=EventLevel.INFO.value,
+                                    message=f"Uploaded '{db_asset.filename}' to Postiz media library",
+                                    payload=media_json,
+                                )
+                            )
+                            await session.commit()
+
+                    if claimed_stage == AssetStatus.ANALYZING:
+                        await drive.move_file(
+                            asset.drive_file_id,
+                            from_folder_id=brand.drive_inbox_folder_id,
+                            to_folder_id=brand.drive_processed_folder_id,
+                        )
+
+                        async with session_maker() as session:
+                            db_asset = (
+                                await session.execute(select(Asset).where(Asset.id == asset_id))
+                            ).scalar_one()
+                            if db_asset.status == AssetStatus.ANALYZING.value:
+                                db_asset.status = assert_transition(
+                                    db_asset.status,
+                                    AssetStatus.CAPTIONING,
+                                ).value
+                            session.add(
+                                JobEvent(
+                                    kind="drive.moved_to_processed",
+                                    ref_id=db_asset.id,
+                                    level=EventLevel.INFO.value,
+                                    message=f"Moved '{db_asset.filename}' to Drive Processed folder",
+                                    payload={
+                                        "drive_file_id": db_asset.drive_file_id,
+                                        "processed_folder_id": brand.drive_processed_folder_id,
+                                    },
+                                )
+                            )
+                            await session.commit()
+
+            except (DriveError, ClaudeIntegrationError, PostizError, Exception) as exc:
+                await logger.aerror(
+                    "asset_analysis_or_upload_failed",
+                    asset_id=str(asset_id),
+                    error=str(exc),
                 )
-
                 async with session_maker() as session:
                     db_asset = (
                         await session.execute(select(Asset).where(Asset.id == asset_id))
                     ).scalar_one()
-                    if db_asset.status == AssetStatus.ANALYZING.value:
-                        db_asset.status = assert_transition(
-                            db_asset.status,
-                            AssetStatus.CAPTIONING,
-                        ).value
+                    db_asset.status = assert_transition(
+                        db_asset.status,
+                        AssetStatus.FAILED,
+                    ).value
+                    db_asset.error = str(exc)
                     session.add(
                         JobEvent(
-                            kind="drive.moved_to_processed",
+                            kind="asset.failed",
                             ref_id=db_asset.id,
-                            level=EventLevel.INFO.value,
-                            message=f"Moved '{db_asset.filename}' to Drive Processed folder",
-                            payload={
-                                "drive_file_id": db_asset.drive_file_id,
-                                "processed_folder_id": brand.drive_processed_folder_id,
-                            },
+                            level=EventLevel.ERROR.value,
+                            message=f"Asset processing failed during analysis/upload: {exc}",
+                            payload={"stage": "analyzing_or_upload"},
                         )
                     )
                     await session.commit()
-
-        except (DriveError, ClaudeIntegrationError, Exception) as exc:
-            await logger.aerror(
-                "asset_analysis_failed",
-                asset_id=str(asset_id),
-                error=str(exc),
-            )
-            async with session_maker() as session:
-                db_asset = (
-                    await session.execute(select(Asset).where(Asset.id == asset_id))
-                ).scalar_one()
-                db_asset.status = assert_transition(db_asset.status, AssetStatus.FAILED).value
-                db_asset.error = str(exc)
-                session.add(
-                    JobEvent(
-                        kind="asset.failed",
-                        ref_id=db_asset.id,
-                        level=EventLevel.ERROR.value,
-                        message=f"Asset processing failed during analysis: {exc}",
-                        payload={"stage": "analyzing"},
-                    )
-                )
-                await session.commit()
-            return
+                return
 
     await generate_and_store_captions_for_asset(
         session_maker,
         asset_id=asset_id,
         claude=claude,
+        postiz=postiz,
+        notifier=notifier,
+        settings=settings,
     )
 
 
@@ -353,6 +780,9 @@ async def run_process_cycle(
     *,
     drive: DriveGateway,
     claude: ClaudeGateway,
+    postiz: PostizClient | None = None,
+    notifier: Notifier | None = None,
+    settings: Settings | None = None,
     max_items: int = 10,
 ) -> int:
     """Claim and process up to max_items ingested or captioning assets."""
@@ -368,6 +798,9 @@ async def run_process_cycle(
             claimed_stage=claimed_stage,
             drive=drive,
             claude=claude,
+            postiz=postiz,
+            notifier=notifier,
+            settings=settings,
         )
         processed += 1
     return processed
