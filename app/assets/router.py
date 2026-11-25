@@ -1,12 +1,26 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Request, status
+from fastapi import APIRouter, BackgroundTasks, Body, Request, status
 
+from app.approvals.schemas import (
+    ApprovalActionResponse,
+    ApproveAssetRequest,
+    CaptionEditRequest,
+    RejectAssetRequest,
+)
+from app.approvals.service import (
+    approve_asset,
+    edit_pending_caption,
+    reject_asset,
+    retry_failed_asset,
+)
 from app.assets.schemas import (
     AssetDetailRead,
     AssetSummaryRead,
+    CaptionRead,
     JobEventRead,
     TriggerJobResponse,
 )
@@ -16,17 +30,24 @@ from app.assets.service import (
     list_job_events,
     request_asset_regeneration,
 )
-from app.assets.state import AssetStatus, EventLevel
+from app.assets.state import AssetStatus, EventLevel, Platform
 from app.core.deps import (
     ClaudeClientDep,
+    CurrentSettings,
     CurrentUser,
     DBSession,
     DriveClientDep,
+    NotifierDep,
     PageParamsDep,
+    PostizClientDep,
 )
 from app.core.pagination import PaginatedResponse
 from app.worker.jobs.ingest import run_ingest_cycle
-from app.worker.jobs.process import generate_and_store_captions_for_asset
+from app.worker.jobs.process import (
+    generate_and_store_captions_for_asset,
+    run_process_cycle,
+)
+from app.worker.jobs.submit import submit_approved_asset
 
 assets_router = APIRouter(prefix="/assets", tags=["assets"])
 ingest_router = APIRouter(prefix="/ingest", tags=["ingest"])
@@ -66,6 +87,87 @@ async def get_asset_detail_route(
     return await get_asset_detail(session, asset_id)
 
 
+@assets_router.patch(
+    "/{asset_id}/captions/{platform}",
+    response_model=CaptionRead,
+    status_code=status.HTTP_200_OK,
+)
+async def patch_asset_caption_route(
+    asset_id: uuid.UUID,
+    platform: Platform,
+    payload: CaptionEditRequest,
+    _user: CurrentUser,
+    session: DBSession,
+) -> CaptionRead:
+    return await edit_pending_caption(
+        session,
+        asset_id=asset_id,
+        platform=platform,
+        payload=payload,
+    )
+
+
+@assets_router.post(
+    "/{asset_id}/approve",
+    response_model=TriggerJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def approve_asset_route(
+    asset_id: uuid.UUID,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    user: CurrentUser,
+    session: DBSession,
+    postiz: PostizClientDep,
+    payload: Annotated[ApproveAssetRequest | None, Body()] = None,
+) -> TriggerJobResponse:
+    effective_payload = payload or ApproveAssetRequest()
+    approved_user_id = None if user.id == uuid.UUID(int=0) else user.id
+    await approve_asset(
+        session,
+        asset_id=asset_id,
+        payload=effective_payload,
+        approved_by_user_id=approved_user_id,
+    )
+    session_maker = request.app.state.session_maker
+    background_tasks.add_task(
+        submit_approved_asset,
+        session_maker,
+        asset_id=asset_id,
+        postiz=postiz,
+    )
+    return TriggerJobResponse(
+        accepted=True,
+        message="Asset approved and submission enqueued",
+    )
+
+
+@assets_router.post(
+    "/{asset_id}/reject",
+    response_model=ApprovalActionResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def reject_asset_route(
+    asset_id: uuid.UUID,
+    payload: RejectAssetRequest,
+    user: CurrentUser,
+    session: DBSession,
+) -> ApprovalActionResponse:
+    rejected_user_id = None if user.id == uuid.UUID(int=0) else user.id
+    updated = await reject_asset(
+        session,
+        asset_id=asset_id,
+        payload=payload,
+        rejected_by_user_id=rejected_user_id,
+    )
+    return ApprovalActionResponse(
+        asset_id=updated.id,
+        action="reject",
+        status=AssetStatus(updated.status),
+        message="Asset rejected",
+    )
+
+
 @assets_router.post(
     "/{asset_id}/regenerate",
     response_model=TriggerJobResponse,
@@ -78,6 +180,9 @@ async def regenerate_captions_route(
     _user: CurrentUser,
     session: DBSession,
     claude: ClaudeClientDep,
+    postiz: PostizClientDep,
+    notifier: NotifierDep,
+    settings: CurrentSettings,
 ) -> TriggerJobResponse:
     await request_asset_regeneration(session, asset_id)
     session_maker = request.app.state.session_maker
@@ -86,10 +191,55 @@ async def regenerate_captions_route(
         session_maker,
         asset_id=asset_id,
         claude=claude,
+        postiz=postiz if settings.approval_mode == "postiz_draft" else None,
+        notifier=notifier,
+        settings=settings,
     )
     return TriggerJobResponse(
         accepted=True,
         message="Caption regeneration enqueued",
+    )
+
+
+@assets_router.post(
+    "/{asset_id}/retry",
+    response_model=TriggerJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def retry_asset_route(
+    asset_id: uuid.UUID,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    _user: CurrentUser,
+    session: DBSession,
+    drive: DriveClientDep,
+    claude: ClaudeClientDep,
+    postiz: PostizClientDep,
+    notifier: NotifierDep,
+    settings: CurrentSettings,
+) -> TriggerJobResponse:
+    _asset, target_job = await retry_failed_asset(session, asset_id=asset_id)
+    session_maker = request.app.state.session_maker
+    if target_job == "submit":
+        background_tasks.add_task(
+            submit_approved_asset,
+            session_maker,
+            asset_id=asset_id,
+            postiz=postiz,
+        )
+    else:
+        background_tasks.add_task(
+            run_process_cycle,
+            session_maker,
+            drive=drive,
+            claude=claude,
+            postiz=postiz,
+            notifier=notifier,
+            settings=settings,
+        )
+    return TriggerJobResponse(
+        accepted=True,
+        message=f"Retry enqueued ({target_job})",
     )
 
 

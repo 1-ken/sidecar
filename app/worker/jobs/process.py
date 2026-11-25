@@ -461,6 +461,7 @@ async def generate_and_store_captions_for_asset(
         next_version = int(max_ver_raw or 0) + 1
         analysis_text = asset.analysis
         filename = asset.filename
+        has_postiz_media = asset.postiz_media is not None
         guide = BrandGuide.model_validate(brand.guide)
         intent = AssetIntent.model_validate(asset.intent or {})
 
@@ -500,6 +501,7 @@ async def generate_and_store_captions_for_asset(
                     settings is not None
                     and settings.approval_mode == "postiz_draft"
                     and postiz is not None
+                    and has_postiz_media
                 )
                 async with session_maker() as session:
                     db_asset = (

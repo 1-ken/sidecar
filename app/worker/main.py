@@ -19,6 +19,7 @@ from app.integrations.drive import GoogleDriveClient
 from app.integrations.postiz import PostizClient
 from app.worker.jobs.ingest import run_ingest_cycle
 from app.worker.jobs.process import run_process_cycle
+from app.worker.jobs.submit import run_submit_cycle
 
 logger = structlog.get_logger(__name__)
 
@@ -84,6 +85,18 @@ async def run_worker(settings: Settings | None = None) -> None:
             "settings": cfg,
         },
         id="process",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        run_submit_cycle,
+        "interval",
+        seconds=30,
+        kwargs={
+            "session_maker": session_maker,
+            "postiz": postiz_client,
+        },
+        id="submit",
         max_instances=1,
         coalesce=True,
     )

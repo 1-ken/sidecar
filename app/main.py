@@ -12,6 +12,7 @@ from sqlalchemy import text
 
 import app.core.models_registry  # noqa: F401 - register ORM models
 from app.approvals.notifier import Notifier, build_notifier
+from app.approvals.router import approvals_router
 from app.assets.router import assets_router, events_router, ingest_router
 from app.auth.router import router as auth_router
 from app.auth.service import LoginRateLimiter, ensure_admin_user
@@ -182,6 +183,7 @@ def create_app(
     api_router.include_router(auth_router)
     api_router.include_router(brands_router)
     api_router.include_router(assets_router)
+    api_router.include_router(approvals_router)
     api_router.include_router(ingest_router)
     api_router.include_router(events_router)
     fastapi_app.include_router(api_router)
