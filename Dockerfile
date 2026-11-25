@@ -10,9 +10,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 WORKDIR /code
 
 COPY pyproject.toml uv.lock ./
-RUN pip install --no-cache-dir uv && uv sync --frozen --no-dev
+RUN pip install --no-cache-dir uv && uv sync --frozen --no-dev --no-install-project
 
 COPY . .
+RUN uv sync --frozen --no-dev
 
 RUN useradd -m -u 1000 app && chown -R app:app /code
 USER app
