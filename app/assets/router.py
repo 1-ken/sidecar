@@ -10,11 +10,23 @@ from app.assets.schemas import (
     JobEventRead,
     TriggerJobResponse,
 )
-from app.assets.service import get_asset_detail, list_assets, list_job_events
+from app.assets.service import (
+    get_asset_detail,
+    list_assets,
+    list_job_events,
+    request_asset_regeneration,
+)
 from app.assets.state import AssetStatus, EventLevel
-from app.core.deps import CurrentUser, DBSession, DriveClientDep, PageParamsDep
+from app.core.deps import (
+    ClaudeClientDep,
+    CurrentUser,
+    DBSession,
+    DriveClientDep,
+    PageParamsDep,
+)
 from app.core.pagination import PaginatedResponse
 from app.worker.jobs.ingest import run_ingest_cycle
+from app.worker.jobs.process import generate_and_store_captions_for_asset
 
 assets_router = APIRouter(prefix="/assets", tags=["assets"])
 ingest_router = APIRouter(prefix="/ingest", tags=["ingest"])
@@ -52,6 +64,33 @@ async def get_asset_detail_route(
     session: DBSession,
 ) -> AssetDetailRead:
     return await get_asset_detail(session, asset_id)
+
+
+@assets_router.post(
+    "/{asset_id}/regenerate",
+    response_model=TriggerJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def regenerate_captions_route(
+    asset_id: uuid.UUID,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    _user: CurrentUser,
+    session: DBSession,
+    claude: ClaudeClientDep,
+) -> TriggerJobResponse:
+    await request_asset_regeneration(session, asset_id)
+    session_maker = request.app.state.session_maker
+    background_tasks.add_task(
+        generate_and_store_captions_for_asset,
+        session_maker,
+        asset_id=asset_id,
+        claude=claude,
+    )
+    return TriggerJobResponse(
+        accepted=True,
+        message="Caption regeneration enqueued",
+    )
 
 
 @ingest_router.post(

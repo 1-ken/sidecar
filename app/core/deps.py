@@ -14,7 +14,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AuthenticationError
 from app.core.pagination import PageParams, get_page_params
 from app.core.security import constant_time_equals, decode_access_token
-from app.integrations.claude import ClaudeClient
+from app.integrations.claude import ClaudeGateway
 from app.integrations.drive import DriveGateway
 from app.integrations.postiz import PostizClient
 
@@ -37,8 +37,8 @@ def get_drive_client(request: Request) -> DriveGateway:
     return client
 
 
-def get_claude_client(request: Request) -> ClaudeClient:
-    client: ClaudeClient = request.app.state.claude_client
+def get_claude_client(request: Request) -> ClaudeGateway:
+    client: ClaudeGateway = request.app.state.claude_client
     return client
 
 
@@ -89,6 +89,6 @@ CurrentSettings = Annotated[Settings, Depends(get_settings)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 PostizClientDep = Annotated[PostizClient, Depends(get_postiz_client)]
 DriveClientDep = Annotated[DriveGateway, Depends(get_drive_client)]
-ClaudeClientDep = Annotated[ClaudeClient, Depends(get_claude_client)]
+ClaudeClientDep = Annotated[ClaudeGateway, Depends(get_claude_client)]
 LoginLimiterDep = Annotated[LoginRateLimiter, Depends(get_login_rate_limiter)]
 PageParamsDep = Annotated[PageParams, Depends(get_page_params)]

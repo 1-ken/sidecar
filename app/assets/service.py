@@ -13,7 +13,7 @@ from app.assets.schemas import (
     CaptionRead,
     JobEventRead,
 )
-from app.assets.state import AssetStatus, EventLevel
+from app.assets.state import AssetStatus, EventLevel, assert_transition
 from app.core.errors import NotFoundError
 from app.core.pagination import PageParams, PaginatedResponse
 
@@ -109,3 +109,26 @@ async def list_job_events(
         limit=page.limit,
         offset=page.offset,
     )
+
+
+async def request_asset_regeneration(
+    session: AsyncSession,
+    asset_id: uuid.UUID,
+) -> Asset:
+    """Transition an asset back to captioning so a new caption version is generated."""
+    asset = await get_asset_or_404(session, asset_id)
+    if asset.status != AssetStatus.CAPTIONING.value:
+        asset.status = assert_transition(asset.status, AssetStatus.CAPTIONING).value
+    asset.error = None
+    session.add(
+        JobEvent(
+            kind="caption.regenerate_requested",
+            ref_id=asset.id,
+            level=EventLevel.INFO.value,
+            message=f"Requested caption regeneration for '{asset.filename}'",
+            payload={"asset_id": str(asset.id)},
+        )
+    )
+    await session.commit()
+    await session.refresh(asset)
+    return asset

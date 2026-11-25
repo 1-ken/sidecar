@@ -6,9 +6,16 @@ from pathlib import Path
 import httpx
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.assets.intent import AssetIntent
+from app.brands.schemas import BrandGuide
 from app.core.config import Settings
 from app.core.db import create_session_maker
-from app.integrations.claude import ClaudeTokenUsage, MediaAnalysisResult
+from app.integrations.claude import (
+    CaptionGenerationResult,
+    ClaudeTokenUsage,
+    GeneratedCaptionsPayload,
+    MediaAnalysisResult,
+)
 from app.integrations.drive import DriveRemoteFile
 from app.worker.jobs.ingest import run_ingest_cycle
 from app.worker.jobs.process import run_process_cycle
@@ -94,6 +101,28 @@ class FakeVisionAnalyzer:
         return MediaAnalysisResult(
             summary="Handcrafted brown leather tote bag on a wooden table, warm natural sunlight, no text.",
             usage=ClaudeTokenUsage(input_tokens=410, output_tokens=62),
+        )
+
+    async def generate_captions(
+        self,
+        *,
+        analysis: str,
+        guide: BrandGuide,
+        intent: AssetIntent,
+        violation_feedback: list[str] | None = None,
+    ) -> CaptionGenerationResult:
+        _ = (analysis, intent, violation_feedback)
+        tags = " ".join(guide.hashtags.always) or "#Brand"
+        return CaptionGenerationResult(
+            captions=GeneratedCaptionsPayload(
+                caption_facebook=f"Handcrafted leather tote built for Nairobi days. DM us to order {tags}",
+                caption_instagram=f"Built for Nairobi hustle. DM us to order {tags} #Nairobi",
+            ),
+            usage=ClaudeTokenUsage(
+                input_tokens=320,
+                output_tokens=95,
+                cache_read_input_tokens=240,
+            ),
         )
 
 

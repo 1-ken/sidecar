@@ -20,7 +20,7 @@ from app.core.db import create_db_engine, create_session_maker
 from app.core.deps import DBSession, PostizClientDep
 from app.core.errors import UpstreamUnavailableError, register_exception_handlers
 from app.core.logging import RequestIdMiddleware, configure_logging
-from app.integrations.claude import ClaudeClient
+from app.integrations.claude import ClaudeClient, ClaudeGateway
 from app.integrations.drive import DriveGateway, GoogleDriveClient
 from app.integrations.postiz import PostizClient, PostizError
 
@@ -89,7 +89,7 @@ def create_app(
     *,
     postiz_client: PostizClient | None = None,
     drive_client: DriveGateway | None = None,
-    claude_client: ClaudeClient | None = None,
+    claude_client: ClaudeGateway | None = None,
 ) -> FastAPI:
     """FastAPI application factory with lifespan-managed resources."""
     cfg = settings or get_settings()
@@ -113,7 +113,7 @@ def create_app(
             credentials_file=cfg.google_credentials_file,
             max_media_bytes=cfg.max_media_bytes,
         )
-        active_claude = claude_client or ClaudeClient(
+        active_claude: ClaudeGateway = claude_client or ClaudeClient(
             api_key=cfg.anthropic_api_key.get_secret_value(),
             model=cfg.claude_model,
         )
@@ -146,7 +146,7 @@ def create_app(
         try:
             yield
         finally:
-            if owned_claude:
+            if owned_claude and isinstance(active_claude, ClaudeClient):
                 await active_claude.aclose()
             if owned_postiz:
                 await active_postiz.aclose()
