@@ -88,6 +88,7 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["app"]
+concurrency = ["greenlet", "thread"]
 omit = [
     "app/scripts/*",
     "app/worker/main.py",
