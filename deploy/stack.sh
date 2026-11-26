@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-POSTIZ_DIR="${POSTIZ_DIR:-$HOME/postiz-app}"
-SIDECAR_DIR="${SIDECAR_DIR:-$HOME/sidecar}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SIDECAR_DIR="${SIDECAR_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+WORKSPACE_ROOT="$(cd "$SIDECAR_DIR/.." && pwd)"
+POSTIZ_DIR="${POSTIZ_DIR:-$WORKSPACE_ROOT/postiz-app}"
 NETWORK_NAME="postiz-shared-net"
 
 ensure_network() {
@@ -17,7 +19,7 @@ case "$CMD" in
     ;;
   up)
     ensure_network
-    echo "Starting Postiz stack ($POSTIZ_DIR)..."
+    echo "Starting Postiz Docker stack ($POSTIZ_DIR)..."
     docker compose -f "$POSTIZ_DIR/docker-compose.yaml" -f "$POSTIZ_DIR/docker-compose.override.yml" up -d
     echo "Starting Sidecar stack ($SIDECAR_DIR)..."
     docker compose -f "$SIDECAR_DIR/docker-compose.yml" up -d --build
@@ -29,9 +31,9 @@ case "$CMD" in
     docker compose -f "$POSTIZ_DIR/docker-compose.yaml" -f "$POSTIZ_DIR/docker-compose.override.yml" down
     ;;
   status)
-    echo "=== Postiz ==="
+    echo "=== Postiz ($POSTIZ_DIR) ==="
     docker compose -f "$POSTIZ_DIR/docker-compose.yaml" -f "$POSTIZ_DIR/docker-compose.override.yml" ps
-    echo "=== Sidecar ==="
+    echo "=== Sidecar ($SIDECAR_DIR) ==="
     docker compose -f "$SIDECAR_DIR/docker-compose.yml" ps
     echo "=== Sidecar Health ==="
     curl -fsS http://127.0.0.1:8000/api/v1/health || true
