@@ -103,6 +103,7 @@ def test_uvicorn_entrypoint_attr_resolves_to_fastapi_instance(
     monkeypatch.setenv("JWT_SECRET", "a-very-long-jwt-secret-for-unit-testing-32")
     monkeypatch.setenv("ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("ADMIN_PASSWORD", "test-password")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     monkeypatch.setenv("POSTIZ_API_KEY", "postiz-test")
     get_settings.cache_clear()

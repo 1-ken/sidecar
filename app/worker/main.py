@@ -14,10 +14,10 @@ from app.assets.state import AssetStatus
 from app.core.config import Settings, get_settings
 from app.core.db import create_db_engine, create_session_maker
 from app.core.logging import configure_logging
-from app.integrations.claude import ClaudeClient
 from app.integrations.drive import GoogleDriveClient
 from app.integrations.media import FfmpegFrameExtractor
 from app.integrations.postiz import PostizClient
+from app.integrations.providers import build_ai_providers
 from app.worker.jobs.ingest import run_ingest_cycle
 from app.worker.jobs.process import run_process_cycle
 from app.worker.jobs.submit import run_submit_cycle
@@ -58,12 +58,9 @@ async def run_worker(settings: Settings | None = None) -> None:
         credentials_file=cfg.google_credentials_file,
         max_media_bytes=cfg.max_media_bytes,
     )
-    claude_client = ClaudeClient(
-        api_key=cfg.anthropic_api_key.get_secret_value(),
-        model=cfg.claude_model,
-    )
-    notifier = build_notifier(cfg)
     frame_extractor = FfmpegFrameExtractor()
+    ai_providers = build_ai_providers(cfg, frame_extractor=frame_extractor)
+    notifier = build_notifier(cfg)
 
     scheduler = AsyncIOScheduler(timezone="UTC")
     scheduler.add_job(
@@ -82,7 +79,8 @@ async def run_worker(settings: Settings | None = None) -> None:
         kwargs={
             "session_maker": session_maker,
             "drive": drive_client,
-            "claude": claude_client,
+            "analyzer": ai_providers.analyzer,
+            "caption_writer": ai_providers.caption_writer,
             "postiz": postiz_client,
             "notifier": notifier,
             "settings": cfg,
@@ -133,7 +131,7 @@ async def run_worker(settings: Settings | None = None) -> None:
         await stop_event.wait()
     finally:
         scheduler.shutdown(wait=True)
-        await claude_client.aclose()
+        await ai_providers.aclose()
         await postiz_client.aclose()
         await engine.dispose()
         released = await release_inflight_assets(cfg.database_url)

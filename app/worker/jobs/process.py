@@ -4,6 +4,7 @@ import tempfile
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from typing import Literal
 
 import structlog
 from sqlalchemy import func, select
@@ -25,10 +26,10 @@ from app.brands.models import Brand, BrandChannel
 from app.brands.schemas import BrandGuide
 from app.core.config import Settings
 from app.core.security import create_approval_action_token
-from app.integrations.claude import ClaudeGateway, ClaudeIntegrationError
+from app.integrations.ai import AIIntegrationError, CaptionWriter, MediaAnalyzer
+from app.integrations.claude import ClaudeGateway, ClaudeMediaAnalyzer
 from app.integrations.drive import DriveError, DriveGateway
 from app.integrations.media import (
-    FfmpegFrameExtractor,
     MediaProcessingError,
     VideoFrameExtractor,
 )
@@ -399,17 +400,22 @@ async def generate_and_store_captions_for_asset(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     asset_id: uuid.UUID,
-    claude: ClaudeGateway,
+    caption_writer: CaptionWriter | None = None,
+    claude: ClaudeGateway | None = None,
     postiz: PostizClient | None = None,
     notifier: Notifier | None = None,
     settings: Settings | None = None,
 ) -> bool:
     """
-    Generate FB + IG captions using brand guide + prompt caching + structured output,
+    Generate FB + IG captions using brand guide + structured output,
     enforcing deterministic guardrails with up to 2 regenerations on failure.
     In `postiz_draft` mode (when postiz + settings are provided), creates Postiz drafts
     and notifies team; otherwise transitions to `pending_approval`.
     """
+    writer: CaptionWriter | ClaudeGateway | None = caption_writer or claude
+    if writer is None:
+        raise ValueError("Either caption_writer or claude must be provided")
+    writer_provider = getattr(writer, "provider_name", "claude")
     async with session_maker() as session:
         stmt = select(Asset).where(Asset.id == asset_id).with_for_update(skip_locked=True)
         asset = (await session.execute(stmt)).scalar_one_or_none()
@@ -473,7 +479,7 @@ async def generate_and_store_captions_for_asset(
     violations: list[str] | None = None
     try:
         for attempt in range(1, MAX_CAPTION_VALIDATION_ATTEMPTS + 1):
-            gen_result = await claude.generate_captions(
+            gen_result = await writer.generate_captions(
                 analysis=analysis_text,
                 guide=guide,
                 intent=intent,
@@ -483,11 +489,12 @@ async def generate_and_store_captions_for_asset(
             async with session_maker() as session:
                 session.add(
                     JobEvent(
-                        kind="claude.caption_usage",
+                        kind=f"{writer_provider}.caption_usage",
                         ref_id=asset_id,
                         level=EventLevel.INFO.value,
-                        message=f"Claude caption call (attempt {attempt}) for '{filename}'",
+                        message=f"{writer_provider.title()} caption call (attempt {attempt}) for '{filename}'",
                         payload={
+                            "provider": writer_provider,
                             "attempt": attempt,
                             "version": next_version,
                             "usage": gen_result.usage.to_dict(),
@@ -603,7 +610,7 @@ async def generate_and_store_captions_for_asset(
             await session.commit()
         return False
 
-    except (ClaudeIntegrationError, Exception) as exc:
+    except (AIIntegrationError, Exception) as exc:
         await logger.aerror(
             "asset_captioning_failed",
             asset_id=str(asset_id),
@@ -635,13 +642,21 @@ async def process_claimed_asset(
     asset_id: uuid.UUID,
     claimed_stage: AssetStatus,
     drive: DriveGateway,
-    claude: ClaudeGateway,
+    analyzer: MediaAnalyzer | None = None,
+    caption_writer: CaptionWriter | None = None,
+    claude: ClaudeGateway | None = None,
     postiz: PostizClient | None = None,
     notifier: Notifier | None = None,
     settings: Settings | None = None,
     frame_extractor: VideoFrameExtractor | None = None,
 ) -> None:
     """Run analysis + Postiz media upload + Drive move, followed by captioning & handoff."""
+    active_analyzer: MediaAnalyzer | None = analyzer
+    if active_analyzer is None and claude is not None:
+        active_analyzer = ClaudeMediaAnalyzer(claude, frame_extractor=frame_extractor)
+    if active_analyzer is None:
+        raise ValueError("Either analyzer or claude must be provided")
+
     if claimed_stage == AssetStatus.ANALYZING or (postiz is not None):
         async with session_maker() as session:
             asset = (await session.execute(select(Asset).where(Asset.id == asset_id))).scalar_one()
@@ -662,25 +677,15 @@ async def process_claimed_asset(
                         await drive.download_to_path(asset.drive_file_id, local_media_path)
 
                     if needs_analysis:
-                        if asset.media_type == MediaType.VIDEO.value:
-                            extractor = frame_extractor or FfmpegFrameExtractor()
-                            frames_dir = Path(tmp_dir) / "frames"
-                            frame_paths = await extractor.extract_frames(
-                                local_media_path,
-                                frames_dir,
-                                num_frames=5,
-                            )
-                            result = await claude.analyze_media(
-                                frame_paths,
-                                mime_type="image/jpeg",
-                                is_video_frames=True,
-                            )
-                        else:
-                            result = await claude.analyze_media(
-                                [local_media_path],
-                                mime_type=asset.mime_type,
-                                is_video_frames=False,
-                            )
+                        media_kind: Literal["image", "video"] = (
+                            "video" if asset.media_type == MediaType.VIDEO.value else "image"
+                        )
+                        result = await active_analyzer.analyze(
+                            local_media_path,
+                            mime_type=asset.mime_type,
+                            media_type=media_kind,
+                        )
+                        analyzer_provider = getattr(active_analyzer, "provider_name", "ai")
 
                         async with session_maker() as session:
                             db_asset = (
@@ -692,8 +697,11 @@ async def process_claimed_asset(
                                     kind="asset.analyzed",
                                     ref_id=db_asset.id,
                                     level=EventLevel.INFO.value,
-                                    message=f"Completed Claude vision analysis for '{db_asset.filename}'",
-                                    payload={"usage": result.usage.to_dict()},
+                                    message=f"Completed {analyzer_provider} media analysis for '{db_asset.filename}'",
+                                    payload={
+                                        "provider": analyzer_provider,
+                                        "usage": result.usage.to_dict(),
+                                    },
                                 )
                             )
                             await session.commit()
@@ -757,7 +765,7 @@ async def process_claimed_asset(
 
             except (
                 DriveError,
-                ClaudeIntegrationError,
+                AIIntegrationError,
                 MediaProcessingError,
                 PostizError,
                 Exception,
@@ -791,6 +799,7 @@ async def process_claimed_asset(
     await generate_and_store_captions_for_asset(
         session_maker,
         asset_id=asset_id,
+        caption_writer=caption_writer,
         claude=claude,
         postiz=postiz,
         notifier=notifier,
@@ -802,7 +811,9 @@ async def run_process_cycle(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     drive: DriveGateway,
-    claude: ClaudeGateway,
+    analyzer: MediaAnalyzer | None = None,
+    caption_writer: CaptionWriter | None = None,
+    claude: ClaudeGateway | None = None,
     postiz: PostizClient | None = None,
     notifier: Notifier | None = None,
     settings: Settings | None = None,
@@ -821,6 +832,8 @@ async def run_process_cycle(
             asset_id=claimed_id,
             claimed_stage=claimed_stage,
             drive=drive,
+            analyzer=analyzer,
+            caption_writer=caption_writer,
             claude=claude,
             postiz=postiz,
             notifier=notifier,

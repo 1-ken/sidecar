@@ -3,12 +3,13 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import EmailStr, Field, SecretStr, field_validator
+from pydantic import EmailStr, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnv = Literal["dev", "test", "prod"]
 ApprovalMode = Literal["postiz_draft", "sidecar"]
 NotifyChannel = Literal["email", "telegram", "slack"]
+AIProvider = Literal["gemini", "claude"]
 
 
 class Settings(BaseSettings):
@@ -37,7 +38,13 @@ class Settings(BaseSettings):
     static_api_key: SecretStr | None = None
     login_rate_limit_per_minute: int = Field(default=10, ge=1, le=1000)
 
-    anthropic_api_key: SecretStr
+    analyzer_provider: AIProvider = "gemini"
+    caption_provider: AIProvider = "gemini"
+
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=3)
+
+    anthropic_api_key: SecretStr | None = None
     claude_model: str = Field(default="claude-sonnet-5-5", min_length=3)
 
     google_credentials_file: str = "/run/secrets/google.json"
@@ -68,13 +75,28 @@ class Settings(BaseSettings):
             raise ValueError(msg)
         return v
 
-    @field_validator("postiz_api_key", "anthropic_api_key", "admin_password")
+    @field_validator("postiz_api_key", "admin_password")
     @classmethod
     def _validate_non_empty_secret(cls, v: SecretStr) -> SecretStr:
         if not v.get_secret_value().strip():
             msg = "Required secret environment variable must not be empty"
             raise ValueError(msg)
         return v
+
+    @model_validator(mode="after")
+    def _validate_ai_provider_keys(self) -> Settings:
+        if "gemini" in (self.analyzer_provider, self.caption_provider):
+            if self.gemini_api_key is None or not self.gemini_api_key.get_secret_value().strip():
+                msg = "GEMINI_API_KEY is required when ANALYZER_PROVIDER or CAPTION_PROVIDER is 'gemini'"
+                raise ValueError(msg)
+        if "claude" in (self.analyzer_provider, self.caption_provider):
+            if (
+                self.anthropic_api_key is None
+                or not self.anthropic_api_key.get_secret_value().strip()
+            ):
+                msg = "ANTHROPIC_API_KEY is required when ANALYZER_PROVIDER or CAPTION_PROVIDER is 'claude'"
+                raise ValueError(msg)
+        return self
 
     @property
     def cors_origin_list(self) -> list[str]:

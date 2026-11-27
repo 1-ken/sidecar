@@ -62,7 +62,7 @@ The service talks to Postiz **only through its public REST API**. Do not modify 
 | Migrations | Alembic (never `create_all` outside tests) |
 | HTTP | `httpx.AsyncClient`, timeouts always set |
 | Retries | `tenacity` |
-| AI | `anthropic` SDK, model name from env |
+| AI | `google-genai` (default) and `anthropic` SDKs behind `MediaAnalyzer` / `CaptionWriter` interfaces, model names from env |
 | Drive | `google-api-python-client` + `google-auth` (sync; wrap with `asyncio.to_thread`) |
 | Scheduling | `APScheduler` in a separate worker process |
 | Auth | Single admin: JWT (`pyjwt`) + `argon2-cffi`; or a static API key for MVP |
@@ -128,7 +128,13 @@ ACCESS_TOKEN_MINUTES=60
 ADMIN_EMAIL=you@example.com
 ADMIN_PASSWORD=<set-on-first-run>
 
-ANTHROPIC_API_KEY=
+ANALYZER_PROVIDER=gemini          # gemini | claude
+CAPTION_PROVIDER=gemini           # gemini | claude
+
+GEMINI_API_KEY=                   # required when analyzer or caption provider is gemini
+GEMINI_MODEL=gemini-3.5-flash-lite  # verify current model string in Google docs
+
+ANTHROPIC_API_KEY=                # required when analyzer or caption provider is claude
 CLAUDE_MODEL=claude-sonnet-5-5    # verify current model string
 
 GOOGLE_CREDENTIALS_FILE=/run/secrets/google.json
@@ -198,12 +204,22 @@ ingested → analyzing → captioning → pending_approval → approved → subm
 - Optional intent from filename: `campaign__cta__YYYY-MM-DD__name.jpg` → `assets.intent`.
 - Sanitize filenames.
 
-### 7.2 Claude
-Two calls, both with timeouts and retry on 429/5xx:
-1. **Analyze**: image (or 4-6 ffmpeg frames for video) → text summary: content, mood, products, visible text, language.
-2. **Caption**: analysis + `brand.guide` + intent → structured output `{caption_facebook, caption_instagram}`. Use tool use / structured output validated by a Pydantic model; never parse free text. Put the guide in a cacheable system block.
+### 7.2 AI Providers (`MediaAnalyzer` & `CaptionWriter`)
+Two small provider-agnostic interfaces (`integrations/ai.py`) with factory selection via `ANALYZER_PROVIDER` and `CAPTION_PROVIDER` (`gemini | claude`):
 
-Post-generation checks in code: no banned words, within platform length limits, non-empty, required hashtags present. On failure, regenerate up to 2 times, then mark `failed`. Log token usage.
+1. **Analyze (`MediaAnalyzer`)**:
+   - **Gemini (`integrations/gemini.py`, default)**:
+     - Images `<= 20 MB`: sent inline (`types.Part.from_bytes`).
+     - Videos (any size) or files `> 20 MB`: upload via the Gemini File API, poll until state is `ACTIVE`, run the analysis prompt, and delete the uploaded file on completion.
+     - Processes both audio and visual streams natively — **no `ffmpeg` frame extraction** on the Gemini path.
+     - Returns a structured summary covering: content, mood, product/setting, spoken words, on-screen text, and language.
+   - **Claude (`integrations/claude.py`)**:
+     - Image (or 4–6 `ffmpeg` keyframes for video) → text summary: content, mood, products, visible text, language.
+2. **Caption (`CaptionWriter`)**:
+   - Analysis + `brand.guide` + intent → structured output `{caption_facebook, caption_instagram}` validated by a Pydantic model (`GeneratedCaptionsPayload`); never parse free text.
+   - Supported by both Gemini (`response_mime_type="application/json"` + `response_schema`) and Claude (tool use / constrained decoding with cacheable system block).
+
+Both calls use timeouts and retry on 429/5xx. Post-generation checks in code are identical regardless of provider: no banned words, within platform length limits, non-empty, required hashtags present. On failure, regenerate up to 2 times, then mark `failed`. Log provider and token usage.
 
 ### 7.3 Postiz client (`integrations/postiz.py`)
 Base URL from `POSTIZ_BASE_URL`. Auth: header `Authorization: <api key>` (raw value, no `Bearer`). **Verify every field below against the Postiz public API docs / OpenAPI before use.**

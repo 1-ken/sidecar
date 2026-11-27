@@ -2,15 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
-from dataclasses import dataclass
+import tempfile
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
 import anthropic
 from anthropic import AsyncAnthropic
 from anthropic.types import ImageBlockParam, TextBlockParam
-from pydantic import BaseModel, Field
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -20,6 +18,24 @@ from tenacity import (
 
 from app.assets.intent import AssetIntent
 from app.brands.schemas import BrandGuide
+from app.integrations.ai import (
+    AIIntegrationError,
+    AIPermanentError,
+    AITransientError,
+    TokenUsage,
+    build_brand_system_prompt,
+    build_caption_user_prompt,
+)
+from app.integrations.ai import (
+    CaptionGenerationResult as CaptionGenerationResult,
+)
+from app.integrations.ai import (
+    GeneratedCaptionsPayload as GeneratedCaptionsPayload,
+)
+from app.integrations.ai import (
+    MediaAnalysisResult as MediaAnalysisResult,
+)
+from app.integrations.media import FfmpegFrameExtractor, VideoFrameExtractor
 
 ClaudeImageMime = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 
@@ -33,57 +49,20 @@ _SUPPORTED_CLAUDE_IMAGE_MIMES: frozenset[str] = frozenset(
 )
 
 
-class ClaudeIntegrationError(Exception):
+class ClaudeIntegrationError(AIIntegrationError):
     """Base error for Anthropic Claude calls."""
 
 
-class ClaudeTransientError(ClaudeIntegrationError):
+class ClaudeTransientError(ClaudeIntegrationError, AITransientError):
     """Retryable rate-limit / timeout / 5xx error from Anthropic."""
 
 
-class ClaudePermanentError(ClaudeIntegrationError):
+class ClaudePermanentError(ClaudeIntegrationError, AIPermanentError):
     """Permanent 4xx / schema / content rejection from Anthropic."""
 
 
-@dataclass(frozen=True, slots=True)
-class ClaudeTokenUsage:
-    input_tokens: int
-    output_tokens: int
-    cache_creation_input_tokens: int = 0
-    cache_read_input_tokens: int = 0
-
-    def to_dict(self) -> dict[str, int]:
-        return {
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "cache_creation_input_tokens": self.cache_creation_input_tokens,
-            "cache_read_input_tokens": self.cache_read_input_tokens,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class MediaAnalysisResult:
-    summary: str
-    usage: ClaudeTokenUsage
-
-
-class GeneratedCaptionsPayload(BaseModel):
-    """Structured output schema enforced via constrained decoding (messages.parse)."""
-
-    caption_facebook: str = Field(
-        ...,
-        description="Complete Facebook Page caption adhering strictly to the brand guide.",
-    )
-    caption_instagram: str = Field(
-        ...,
-        description="Complete Instagram caption (max 2200 chars) adhering strictly to the brand guide.",
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class CaptionGenerationResult:
-    captions: GeneratedCaptionsPayload
-    usage: ClaudeTokenUsage
+# Backwards-compatible alias
+ClaudeTokenUsage = TokenUsage
 
 
 class ClaudeGateway(Protocol):
@@ -124,18 +103,7 @@ def build_cached_brand_system_blocks(guide: BrandGuide) -> list[TextBlockParam]:
     Build deterministic cacheable system blocks placing the brand guide inside an
     ephemeral cache breakpoint per Spec §7.2.
     """
-    guide_json = json.dumps(guide.model_dump(), sort_keys=True, ensure_ascii=False, indent=2)
-    system_text = (
-        "You are an expert social media copywriter generating platform-tailored captions "
-        "for Facebook Page and Instagram.\n"
-        "Follow EVERY rule in the Brand Guide JSON below:\n"
-        "- Match the specified voice and emoji rules.\n"
-        "- NEVER include any word or phrase from banned_words.\n"
-        "- ALWAYS include every hashtag listed in hashtags.always in BOTH captions, and "
-        "choose relevant tags from hashtags.pool.\n"
-        "- Keep Instagram captions well within 2,200 characters and Facebook captions natural.\n\n"
-        f"<brand_guide>\n{guide_json}\n</brand_guide>"
-    )
+    system_text = build_brand_system_prompt(guide)
     return [
         {
             "type": "text",
@@ -147,6 +115,8 @@ def build_cached_brand_system_blocks(guide: BrandGuide) -> list[TextBlockParam]:
 
 class ClaudeClient:
     """Async Anthropic wrapper for vision media analysis and structured caption generation."""
+
+    provider_name: str = "claude"
 
     def __init__(
         self,
@@ -266,36 +236,18 @@ class ClaudeClient:
         violation_feedback: list[str] | None = None,
     ) -> CaptionGenerationResult:
         system_blocks = build_cached_brand_system_blocks(guide)
-
-        intent_lines: list[str] = []
-        if intent.campaign:
-            intent_lines.append(f"- Campaign: {intent.campaign}")
-        if intent.cta:
-            intent_lines.append(f"- Preferred CTA: {intent.cta}")
-        if intent.target_date:
-            intent_lines.append(f"- Target date: {intent.target_date}")
-        intent_section = "\n".join(intent_lines) if intent_lines else "None specified."
-
-        prompt_parts = [
-            f"<media_analysis>\n{analysis.strip()}\n</media_analysis>",
-            f"<post_intent>\n{intent_section}\n</post_intent>",
-            "Generate distinct, engaging Facebook Page and Instagram captions for this asset.",
-        ]
-        if violation_feedback:
-            joined = "\n".join(f"- {item}" for item in violation_feedback)
-            prompt_parts.append(
-                "<previous_attempt_violations>\n"
-                "Your previous draft failed validation. Fix ALL of the following issues:\n"
-                f"{joined}\n"
-                "</previous_attempt_violations>"
-            )
+        user_prompt = build_caption_user_prompt(
+            analysis=analysis,
+            intent=intent,
+            violation_feedback=violation_feedback,
+        )
 
         try:
             response = await self._client.messages.parse(
                 model=self.model,
                 max_tokens=1500,
                 system=system_blocks,
-                messages=[{"role": "user", "content": "\n\n".join(prompt_parts)}],
+                messages=[{"role": "user", "content": user_prompt}],
                 output_format=GeneratedCaptionsPayload,
             )
         except (
@@ -321,4 +273,43 @@ class ClaudeClient:
         return CaptionGenerationResult(
             captions=parsed,
             usage=self._extract_usage(response.usage),
+        )
+
+
+class ClaudeMediaAnalyzer:
+    """MediaAnalyzer adapter for Claude that uses ffmpeg keyframe extraction for videos."""
+
+    provider_name: str = "claude"
+
+    def __init__(
+        self,
+        client: ClaudeGateway,
+        frame_extractor: VideoFrameExtractor | None = None,
+    ) -> None:
+        self._client = client
+        self._frame_extractor = frame_extractor or FfmpegFrameExtractor()
+
+    async def analyze(
+        self,
+        media_path: Path,
+        *,
+        mime_type: str,
+        media_type: Literal["image", "video"],
+    ) -> MediaAnalysisResult:
+        if media_type == "video":
+            with tempfile.TemporaryDirectory(prefix="sidecar_frames_") as tmp_dir:
+                frame_paths = await self._frame_extractor.extract_frames(
+                    media_path,
+                    Path(tmp_dir) / "frames",
+                    num_frames=5,
+                )
+                return await self._client.analyze_media(
+                    frame_paths,
+                    mime_type="image/jpeg",
+                    is_video_frames=True,
+                )
+        return await self._client.analyze_media(
+            [media_path],
+            mime_type=mime_type,
+            is_video_frames=False,
         )

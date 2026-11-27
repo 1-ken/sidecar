@@ -105,7 +105,7 @@ def create_app(
         engine = create_db_engine(cfg.database_url)
         session_maker = create_session_maker(engine)
         owned_postiz = postiz_client is None
-        owned_claude = claude_client is None
+        owned_claude = claude_client is None and cfg.anthropic_api_key is not None
 
         active_postiz = postiz_client or PostizClient(
             base_url=cfg.postiz_base_url,
@@ -116,9 +116,13 @@ def create_app(
             credentials_file=cfg.google_credentials_file,
             max_media_bytes=cfg.max_media_bytes,
         )
-        active_claude: ClaudeGateway = claude_client or ClaudeClient(
-            api_key=cfg.anthropic_api_key.get_secret_value(),
-            model=cfg.claude_model,
+        active_claude: ClaudeGateway | None = claude_client or (
+            ClaudeClient(
+                api_key=cfg.anthropic_api_key.get_secret_value(),
+                model=cfg.claude_model,
+            )
+            if cfg.anthropic_api_key is not None
+            else None
         )
         active_notifier: Notifier = notifier or build_notifier(cfg)
 
