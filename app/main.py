@@ -22,9 +22,12 @@ from app.core.db import create_db_engine, create_session_maker
 from app.core.deps import DBSession, PostizClientDep
 from app.core.errors import UpstreamUnavailableError, register_exception_handlers
 from app.core.logging import RequestIdMiddleware, configure_logging
+from app.integrations.ai import CaptionWriter, MediaAnalyzer
 from app.integrations.claude import ClaudeClient, ClaudeGateway
 from app.integrations.drive import DriveGateway, GoogleDriveClient
 from app.integrations.postiz import PostizClient, PostizError
+from app.integrations.providers import build_ai_providers
+from app.playground.router import router as playground_router
 
 logger = structlog.get_logger(__name__)
 
@@ -92,6 +95,8 @@ def create_app(
     postiz_client: PostizClient | None = None,
     drive_client: DriveGateway | None = None,
     claude_client: ClaudeGateway | None = None,
+    media_analyzer: MediaAnalyzer | None = None,
+    caption_writer: CaptionWriter | None = None,
     notifier: Notifier | None = None,
 ) -> FastAPI:
     """FastAPI application factory with lifespan-managed resources."""
@@ -129,9 +134,20 @@ def create_app(
         app.state.settings = cfg
         app.state.engine = engine
         app.state.session_maker = session_maker
+        ai_bundle = (
+            build_ai_providers(cfg)
+            if media_analyzer is None or caption_writer is None
+            else None
+        )
         app.state.postiz_client = active_postiz
         app.state.drive_client = active_drive
         app.state.claude_client = active_claude
+        app.state.media_analyzer = media_analyzer or (
+            ai_bundle.analyzer if ai_bundle is not None else active_claude
+        )
+        app.state.caption_writer = caption_writer or (
+            ai_bundle.caption_writer if ai_bundle is not None else active_claude
+        )
         app.state.notifier = active_notifier
         app.state.login_rate_limiter = LoginRateLimiter(
             max_attempts=cfg.login_rate_limit_per_minute,
@@ -183,6 +199,7 @@ def create_app(
     register_exception_handlers(fastapi_app)
 
     api_router = APIRouter(prefix=cfg.api_prefix)
+    api_router.include_router(playground_router)
     api_router.include_router(_build_system_router())
     api_router.include_router(auth_router)
     api_router.include_router(brands_router)

@@ -15,6 +15,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AuthenticationError
 from app.core.pagination import PageParams, get_page_params
 from app.core.security import constant_time_equals, decode_access_token
+from app.integrations.ai import CaptionWriter, MediaAnalyzer
 from app.integrations.claude import ClaudeGateway
 from app.integrations.drive import DriveGateway
 from app.integrations.postiz import PostizClient
@@ -41,6 +42,16 @@ def get_drive_client(request: Request) -> DriveGateway:
 def get_claude_client(request: Request) -> ClaudeGateway:
     client: ClaudeGateway = request.app.state.claude_client
     return client
+
+
+def get_media_analyzer(request: Request) -> MediaAnalyzer:
+    analyzer: MediaAnalyzer = request.app.state.media_analyzer
+    return analyzer
+
+
+def get_caption_writer(request: Request) -> CaptionWriter:
+    writer: CaptionWriter = request.app.state.caption_writer
+    return writer
 
 
 def get_notifier(request: Request) -> Notifier:
@@ -90,12 +101,26 @@ async def get_current_user(
     return user
 
 
+async def get_playground_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> User | None:
+    """Require auth in prod; allow unauthenticated interactive /docs usage in dev/test."""
+    if settings.app_env != "prod":
+        return None
+    return await get_current_user(credentials=credentials, session=session, settings=settings)
+
+
 DBSession = Annotated[AsyncSession, Depends(get_db_session)]
 CurrentSettings = Annotated[Settings, Depends(get_settings)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
+PlaygroundUser = Annotated[User | None, Depends(get_playground_user)]
 PostizClientDep = Annotated[PostizClient, Depends(get_postiz_client)]
 DriveClientDep = Annotated[DriveGateway, Depends(get_drive_client)]
 ClaudeClientDep = Annotated[ClaudeGateway, Depends(get_claude_client)]
+MediaAnalyzerDep = Annotated[MediaAnalyzer, Depends(get_media_analyzer)]
+CaptionWriterDep = Annotated[CaptionWriter, Depends(get_caption_writer)]
 NotifierDep = Annotated[Notifier, Depends(get_notifier)]
 LoginLimiterDep = Annotated[LoginRateLimiter, Depends(get_login_rate_limiter)]
 PageParamsDep = Annotated[PageParams, Depends(get_page_params)]
