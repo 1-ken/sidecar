@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import parse_qs, urlparse
 
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -45,6 +48,83 @@ def classify_media_type(mime_type: str) -> MediaType | None:
     if normalized in ALLOWED_VIDEO_MIMES:
         return MediaType.VIDEO
     return None
+
+
+_DRIVE_FOLDER_PATH_RE = re.compile(r"/folders/([A-Za-z0-9_-]+)")
+
+
+def extract_drive_folder_id(raw: str) -> str:
+    """
+    Extract a Google Drive folder ID from either a full Drive folder URL
+    (e.g. 'https://drive.google.com/drive/folders/1AbCdEf...?usp=sharing')
+    or a raw folder ID string.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if "drive.google.com" in cleaned or cleaned.startswith(("http://", "https://")):
+        parsed = urlparse(cleaned)
+        match = _DRIVE_FOLDER_PATH_RE.search(parsed.path)
+        if match:
+            return match.group(1)
+        qs_id = parse_qs(parsed.query).get("id")
+        if qs_id and qs_id[0].strip():
+            return qs_id[0].strip()
+    return cleaned
+
+
+def is_placeholder_folder_id(folder_id: str) -> bool:
+    """Return True if folder_id is empty or an unconfigured seed placeholder."""
+    cleaned = folder_id.strip().lower()
+    return not cleaned or cleaned.startswith("replace-with-")
+
+
+@dataclass(frozen=True, slots=True)
+class DriveCredentialsStatus:
+    found: bool
+    credentials_path: str
+    service_account_email: str | None = None
+    project_id: str | None = None
+    error: str | None = None
+
+
+def inspect_drive_credentials_file(credentials_file: str) -> DriveCredentialsStatus:
+    """Read client_email and project_id from the service account JSON without network calls."""
+    cred_path = Path(credentials_file)
+    if not cred_path.is_file():
+        return DriveCredentialsStatus(
+            found=False,
+            credentials_path=credentials_file,
+            error=f"Credentials file not found at '{credentials_file}'",
+        )
+    try:
+        raw_data = json.loads(cred_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return DriveCredentialsStatus(
+            found=True,
+            credentials_path=credentials_file,
+            error=f"Invalid JSON in credentials file: {exc}",
+        )
+    if not isinstance(raw_data, dict):
+        return DriveCredentialsStatus(
+            found=True,
+            credentials_path=credentials_file,
+            error="Credentials JSON root must be an object",
+        )
+    email = raw_data.get("client_email")
+    project_id = raw_data.get("project_id")
+    if not isinstance(email, str) or not email.strip():
+        return DriveCredentialsStatus(
+            found=True,
+            credentials_path=credentials_file,
+            error="Credentials JSON missing 'client_email' (must be a Google Service Account key)",
+        )
+    return DriveCredentialsStatus(
+        found=True,
+        credentials_path=credentials_file,
+        service_account_email=email.strip(),
+        project_id=str(project_id).strip() if project_id else None,
+    )
 
 
 class DriveError(Exception):

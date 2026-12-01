@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     claude_model: str = Field(default="claude-sonnet-5-5", min_length=3)
 
+    drive_enabled: bool = True
+    postiz_enabled: bool = False
     google_credentials_file: str = "/run/secrets/google.json"
     drive_poll_seconds: int = Field(default=60, ge=5, le=86400)
     max_media_bytes: int = Field(default=150 * 1024 * 1024, ge=1024)

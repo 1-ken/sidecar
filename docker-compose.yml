@@ -25,6 +25,8 @@ services:
       - .env
     ports:
       - "${SIDECAR_API_PORT:-8000}:8000"
+    volumes:
+      - ./secrets:/run/secrets:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -47,6 +49,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    volumes:
+      - ./secrets:/run/secrets:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

@@ -22,6 +22,7 @@ from app.core.db import create_db_engine, create_session_maker
 from app.core.deps import DBSession, PostizClientDep
 from app.core.errors import UpstreamUnavailableError, register_exception_handlers
 from app.core.logging import RequestIdMiddleware, configure_logging
+from app.drive.router import router as drive_router
 from app.integrations.ai import CaptionWriter, MediaAnalyzer
 from app.integrations.claude import ClaudeClient, ClaudeGateway
 from app.integrations.drive import DriveGateway, GoogleDriveClient
@@ -200,6 +201,7 @@ def create_app(
 
     api_router = APIRouter(prefix=cfg.api_prefix)
     api_router.include_router(playground_router)
+    api_router.include_router(drive_router)
     api_router.include_router(_build_system_router())
     api_router.include_router(auth_router)
     api_router.include_router(brands_router)
