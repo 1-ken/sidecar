@@ -51,11 +51,26 @@ class SyncedDriveAssetRead(BaseModel):
     analysis: str | None = None
     caption_facebook: str | None = None
     caption_instagram: str | None = None
+    caption_bluesky: str | None = None
+    scheduled_for: datetime | None = None
+    postiz_post_id: str | None = None
     error: str | None = None
     updated_at: datetime
 
 
 class DriveSyncNowResponse(BaseModel):
+    """Inbox sync: analyze + caption; auto_schedule uses find-slot, else leave pending."""
+
     ingested_count: int
     processed_count: int
+    approved_count: int = 0
+    submitted_count: int = 0
+    assets: list[SyncedDriveAssetRead] = Field(default_factory=list)
+
+
+class DrivePublishNowResponse(BaseModel):
+    """Step 2: approve pending assets and schedule/post to mapped Postiz channels."""
+
+    approved_count: int
+    submitted_count: int
     assets: list[SyncedDriveAssetRead] = Field(default_factory=list)

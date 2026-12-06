@@ -18,6 +18,7 @@ class PlaygroundGenerateResponse(BaseModel):
     analysis: str
     caption_facebook: str
     caption_instagram: str
+    caption_bluesky: str
     attempts: int
     guide_used: BrandGuide
     analysis_usage: dict[str, int]

@@ -8,6 +8,7 @@ from app.core.errors import IllegalStateTransitionError
 class Platform(StrEnum):
     FACEBOOK = "facebook"
     INSTAGRAM = "instagram"
+    BLUESKY = "bluesky"
 
 
 class MediaType(StrEnum):
@@ -56,6 +57,7 @@ ALLOWED_ASSET_TRANSITIONS: dict[AssetStatus, frozenset[AssetStatus]] = {
     AssetStatus.CAPTIONING: frozenset(
         {
             AssetStatus.PENDING_APPROVAL,
+            AssetStatus.APPROVED,  # auto_schedule mode
             AssetStatus.SUBMITTED,  # postiz_draft mode direct draft handoff
             AssetStatus.FAILED,
             AssetStatus.INGESTED,  # graceful worker shutdown release if needed

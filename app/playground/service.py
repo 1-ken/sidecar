@@ -267,6 +267,8 @@ async def run_playground_generation(
             caption_facebook=gen_res.captions.caption_facebook,
             caption_instagram=gen_res.captions.caption_instagram,
             guide=guide,
+            caption_bluesky=gen_res.captions.caption_bluesky,
+            require_bluesky=True,
         )
         if not current_violations:
             return PlaygroundGenerateResponse(
@@ -278,6 +280,7 @@ async def run_playground_generation(
                 analysis=analysis_res.summary,
                 caption_facebook=gen_res.captions.caption_facebook.strip(),
                 caption_instagram=gen_res.captions.caption_instagram.strip(),
+                caption_bluesky=gen_res.captions.caption_bluesky.strip(),
                 attempts=attempt,
                 guide_used=guide,
                 analysis_usage=analysis_res.usage.to_dict(),

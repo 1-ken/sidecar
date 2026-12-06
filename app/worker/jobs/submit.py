@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.assets.intent import AssetIntent
 from app.assets.models import Asset, Caption, JobEvent
+from app.assets.scheduling import resolve_schedule_datetime
 from app.assets.state import (
     AssetStatus,
     CaptionStatus,
@@ -19,6 +20,7 @@ from app.assets.state import (
 )
 from app.brands.models import Brand, BrandChannel
 from app.integrations.postiz import (
+    BlueskySettings,
     FacebookSettings,
     InstagramSettings,
     PostizClient,
@@ -27,7 +29,6 @@ from app.integrations.postiz import (
     PostizPostType,
     PostizRateLimitError,
 )
-from app.worker.jobs.process import resolve_target_post_datetime
 
 logger = structlog.get_logger(__name__)
 
@@ -171,6 +172,56 @@ async def _submit_under_lock(
     now_utc = datetime.now(UTC)
     intent = AssetIntent.model_validate(asset.intent or {})
 
+    # Resolve a shared schedule once when captions lack scheduled_for
+    shared_target: datetime | None = None
+    any_needs_resolve = False
+    for ch in channels:
+        maybe = latest_by_platform.get(ch.platform)
+        if maybe is None or maybe.postiz_post_id:
+            continue
+        scheduled = maybe.scheduled_for
+        if scheduled is None or scheduled <= now_utc:
+            any_needs_resolve = True
+            break
+    if any_needs_resolve:
+        resolution = await resolve_schedule_datetime(
+            brand=brand,
+            intent=intent,
+            postiz=postiz,
+            channels=list(channels),
+        )
+        shared_target = resolution.chosen
+        async with session_maker() as session:
+            session.add(
+                JobEvent(
+                    kind="schedule.resolved",
+                    ref_id=asset_id,
+                    level=EventLevel.INFO.value,
+                    message=f"Resolved schedule via {resolution.source}",
+                    payload={
+                        "source": resolution.source,
+                        "chosen": resolution.chosen.isoformat(),
+                        "suggested": (
+                            resolution.suggested.isoformat() if resolution.suggested else None
+                        ),
+                        "find_slot": (
+                            resolution.find_slot.isoformat() if resolution.find_slot else None
+                        ),
+                    },
+                )
+            )
+            for ch in channels:
+                maybe_cap = latest_by_platform.get(ch.platform)
+                if maybe_cap is None or maybe_cap.postiz_post_id:
+                    continue
+                if maybe_cap.scheduled_for is None or maybe_cap.scheduled_for <= now_utc:
+                    db_cap = (
+                        await session.execute(select(Caption).where(Caption.id == maybe_cap.id))
+                    ).scalar_one()
+                    db_cap.scheduled_for = resolution.chosen
+                    maybe_cap.scheduled_for = resolution.chosen
+            await session.commit()
+
     for ch in channels:
         maybe_cap = latest_by_platform.get(ch.platform)
         if maybe_cap is None:
@@ -183,19 +234,23 @@ async def _submit_under_lock(
         if cap.scheduled_for is not None and cap.scheduled_for > now_utc:
             post_type: PostizPostType = "schedule"
             target_dt = cap.scheduled_for
-        elif intent.target_date:
-            candidate_dt = resolve_target_post_datetime(intent)
-            post_type = "schedule" if candidate_dt > now_utc else "now"
-            target_dt = candidate_dt
+        elif shared_target is not None and shared_target > now_utc:
+            post_type = "schedule"
+            target_dt = shared_target
+        elif shared_target is not None:
+            post_type = "now"
+            target_dt = now_utc
         else:
             post_type = "now"
             target_dt = now_utc
 
-        provider_settings: FacebookSettings | InstagramSettings
+        provider_settings: FacebookSettings | InstagramSettings | BlueskySettings
         if ch.platform == Platform.FACEBOOK.value:
             provider_settings = FacebookSettings(
                 title=asset.filename if asset.media_type == MediaType.VIDEO.value else None
             )
+        elif ch.platform == Platform.BLUESKY.value:
+            provider_settings = BlueskySettings()
         else:
             raw_ident = by_int_id.get(ch.postiz_integration_id, "instagram")
             ig_type = "instagram-standalone" if raw_ident == "instagram-standalone" else "instagram"

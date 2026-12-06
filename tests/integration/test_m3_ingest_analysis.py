@@ -117,6 +117,7 @@ class FakeVisionAnalyzer:
             captions=GeneratedCaptionsPayload(
                 caption_facebook=f"Handcrafted leather tote built for Nairobi days. DM us to order {tags}",
                 caption_instagram=f"Built for Nairobi hustle. DM us to order {tags} #Nairobi",
+                caption_bluesky="Handcrafted for Nairobi #SavannaCraft",
             ),
             usage=ClaudeTokenUsage(
                 input_tokens=320,

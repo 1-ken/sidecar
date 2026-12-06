@@ -15,6 +15,8 @@ class CaptionEditRequest(BaseModel):
 class ApproveAssetRequest(BaseModel):
     captions: dict[Platform, str] | None = None
     scheduled_for: datetime | None = None
+    # When True (and scheduled_for is None), submit resolves via Postiz find-slot.
+    use_channel_timeslot: bool = True
 
     @field_validator("scheduled_for")
     @classmethod

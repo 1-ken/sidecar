@@ -4,9 +4,11 @@ import re
 
 from app.brands.schemas import BrandGuide
 
-# Verified against FacebookProvider.maxLength() and InstagramProvider.maxLength() in postiz-app
+# Verified against FacebookProvider.maxLength() and InstagramProvider.maxLength() in postiz-app.
+# Bluesky ~300 graphemes; use 300 chars as a safe sidecar guardrail.
 FACEBOOK_MAX_CHARS = 63_206
 INSTAGRAM_MAX_CHARS = 2_200
+BLUESKY_MAX_CHARS = 300
 
 
 def _contains_banned_term(text: str, term: str) -> bool:
@@ -58,31 +60,59 @@ def validate_single_platform_caption(
     return errors
 
 
+_PLATFORM_MAX_CHARS: dict[str, int] = {
+    "facebook": FACEBOOK_MAX_CHARS,
+    "instagram": INSTAGRAM_MAX_CHARS,
+    "bluesky": BLUESKY_MAX_CHARS,
+}
+
+
+def validate_captions_for_platforms(
+    *,
+    captions: dict[str, str],
+    platforms: set[str] | frozenset[str],
+    guide: BrandGuide,
+) -> list[str]:
+    """Validate captions only for the platforms the brand actually posts to."""
+    violations: list[str] = []
+    for platform in sorted(platforms):
+        max_chars = _PLATFORM_MAX_CHARS.get(platform)
+        if max_chars is None:
+            violations.append(f"{platform}: unsupported platform for caption validation")
+            continue
+        violations.extend(
+            validate_single_platform_caption(
+                platform=platform,
+                text=captions.get(platform, ""),
+                max_chars=max_chars,
+                guide=guide,
+            )
+        )
+    return violations
+
+
 def validate_caption_pair(
     *,
     caption_facebook: str,
     caption_instagram: str,
     guide: BrandGuide,
+    caption_bluesky: str | None = None,
+    require_bluesky: bool = False,
 ) -> list[str]:
     """
     Deterministic post-generation caption checks per Spec §7.2:
     non-empty, platform length limits, no banned words, required hashtags present.
     """
-    violations: list[str] = []
-    violations.extend(
-        validate_single_platform_caption(
-            platform="facebook",
-            text=caption_facebook,
-            max_chars=FACEBOOK_MAX_CHARS,
-            guide=guide,
-        )
+    platforms: set[str] = {"facebook", "instagram"}
+    captions = {
+        "facebook": caption_facebook,
+        "instagram": caption_instagram,
+    }
+    if require_bluesky:
+        platforms.add("bluesky")
+        captions["bluesky"] = caption_bluesky or ""
+    return validate_captions_for_platforms(
+        captions=captions,
+        platforms=platforms,
+        guide=guide,
     )
-    violations.extend(
-        validate_single_platform_caption(
-            platform="instagram",
-            text=caption_instagram,
-            max_chars=INSTAGRAM_MAX_CHARS,
-            guide=guide,
-        )
-    )
-    return violations

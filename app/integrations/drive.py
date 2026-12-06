@@ -148,9 +148,20 @@ class DriveRemoteFile:
 
 
 class DriveGateway(Protocol):
-    async def list_folder_media(self, folder_id: str) -> list[DriveRemoteFile]: ...
+    async def list_folder_media(
+        self,
+        folder_id: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> list[DriveRemoteFile]: ...
 
-    async def download_to_path(self, file_id: str, destination: Path) -> int: ...
+    async def download_to_path(
+        self,
+        file_id: str,
+        destination: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> int: ...
 
     async def move_file(
         self,
@@ -172,6 +183,13 @@ def _map_http_error(exc: HttpError, action: str) -> DriveError:
             f"Transient Google Drive error ({status}) during {action}: {exc}"
         )
     return DrivePermanentError(f"Permanent Google Drive error ({status}) during {action}: {exc}")
+
+
+def _map_transport_error(exc: BaseException, action: str) -> DriveTransientError:
+    """Map TCP/DNS/timeout failures (e.g. ConnectionRefusedError) to retryable Drive errors."""
+    return DriveTransientError(
+        f"Transient Google Drive transport error during {action}: {exc}"
+    )
 
 
 class GoogleDriveClient:
@@ -202,7 +220,13 @@ class GoogleDriveClient:
         )
         return build("drive", "v3", credentials=creds, cache_discovery=False)
 
-    def _list_folder_sync(self, folder_id: str) -> list[DriveRemoteFile]:
+    def _list_folder_sync(
+        self,
+        folder_id: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> list[DriveRemoteFile]:
+        limit = self._max_media_bytes if max_bytes is None else max_bytes
         service = self._build_service()
         escaped_folder = folder_id.replace("'", "\\'")
         query = (
@@ -232,7 +256,7 @@ class GoogleDriveClient:
                         continue
                     raw_size = raw.get("size")
                     size_int = int(raw_size) if raw_size is not None else None
-                    if size_int is not None and size_int > self._max_media_bytes:
+                    if size_int is not None and size_int > limit:
                         continue
                     items.append(
                         DriveRemoteFile(
@@ -247,9 +271,18 @@ class GoogleDriveClient:
                     break
         except HttpError as exc:
             raise _map_http_error(exc, "list_folder_media") from exc
+        except (OSError, TimeoutError, ConnectionError) as exc:
+            raise _map_transport_error(exc, "list_folder_media") from exc
         return items
 
-    def _download_sync(self, file_id: str, destination: Path) -> int:
+    def _download_sync(
+        self,
+        file_id: str,
+        destination: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> int:
+        limit = self._max_media_bytes if max_bytes is None else max_bytes
         service = self._build_service()
         request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
         total_written = 0
@@ -264,13 +297,16 @@ class GoogleDriveClient:
                 while not done:
                     _status, done = downloader.next_chunk()
                     total_written = destination.stat().st_size
-                    if total_written > self._max_media_bytes:
+                    if total_written > limit:
                         raise DrivePermanentError(
-                            f"Drive file '{file_id}' exceeds max allowed size ({self._max_media_bytes} bytes)"
+                            f"Drive file '{file_id}' exceeds max allowed size ({limit} bytes)"
                         )
         except HttpError as exc:
             destination.unlink(missing_ok=True)
             raise _map_http_error(exc, "download_to_path") from exc
+        except (OSError, TimeoutError, ConnectionError) as exc:
+            destination.unlink(missing_ok=True)
+            raise _map_transport_error(exc, "download_to_path") from exc
         except Exception:
             destination.unlink(missing_ok=True)
             raise
@@ -309,6 +345,8 @@ class GoogleDriveClient:
             service.files().update(**kwargs).execute()
         except HttpError as exc:
             raise _map_http_error(exc, "move_file") from exc
+        except (OSError, TimeoutError, ConnectionError) as exc:
+            raise _map_transport_error(exc, "move_file") from exc
 
     @retry(
         retry=retry_if_exception(_is_transient_drive_error),
@@ -316,8 +354,15 @@ class GoogleDriveClient:
         wait=wait_exponential(multiplier=0.5, min=0.5, max=4.0),
         reraise=True,
     )
-    async def list_folder_media(self, folder_id: str) -> list[DriveRemoteFile]:
-        return await asyncio.to_thread(self._list_folder_sync, folder_id)
+    async def list_folder_media(
+        self,
+        folder_id: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> list[DriveRemoteFile]:
+        return await asyncio.to_thread(
+            self._list_folder_sync, folder_id, max_bytes=max_bytes
+        )
 
     @retry(
         retry=retry_if_exception(_is_transient_drive_error),
@@ -325,8 +370,16 @@ class GoogleDriveClient:
         wait=wait_exponential(multiplier=1.0, min=1.0, max=6.0),
         reraise=True,
     )
-    async def download_to_path(self, file_id: str, destination: Path) -> int:
-        return await asyncio.to_thread(self._download_sync, file_id, destination)
+    async def download_to_path(
+        self,
+        file_id: str,
+        destination: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> int:
+        return await asyncio.to_thread(
+            self._download_sync, file_id, destination, max_bytes=max_bytes
+        )
 
     @retry(
         retry=retry_if_exception(_is_transient_drive_error),

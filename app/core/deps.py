@@ -74,15 +74,16 @@ async def get_current_user(
 
     raw_token = credentials.credentials.strip()
 
-    # Optional static API key support per spec §3
-    if settings.static_api_key is not None:
-        configured_key = settings.static_api_key.get_secret_value()
+    # Machine / Nest proxy auth: SIDECAR_SERVICE_TOKEN or legacy STATIC_API_KEY
+    for secret in (settings.sidecar_service_token, settings.static_api_key):
+        if secret is None:
+            continue
+        configured_key = secret.get_secret_value()
         if configured_key and constant_time_equals(raw_token, configured_key):
-            # Return synthetic active admin principal
             return User(
                 id=uuid.UUID(int=0),
                 email=str(settings.admin_email),
-                password_hash="static-api-key",  # noqa: S106
+                password_hash="service-token",  # noqa: S106
                 is_active=True,
             )
 

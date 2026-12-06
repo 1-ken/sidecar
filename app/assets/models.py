@@ -88,7 +88,7 @@ class Caption(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="uq_captions_asset_platform_version",
         ),
         CheckConstraint(
-            "platform IN ('facebook', 'instagram')",
+            "platform IN ('facebook', 'instagram', 'bluesky')",
             name="ck_captions_platform",
         ),
         CheckConstraint(

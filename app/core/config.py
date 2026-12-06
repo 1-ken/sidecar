@@ -7,9 +7,19 @@ from pydantic import EmailStr, Field, SecretStr, field_validator, model_validato
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnv = Literal["dev", "test", "prod"]
+# Legacy global default; new brands prefer Brand.automation_mode.
+# "sidecar" maps to approval_required; "postiz_draft" maps to postiz_draft.
 ApprovalMode = Literal["postiz_draft", "sidecar"]
+BrandAutomationMode = Literal["approval_required", "auto_schedule", "postiz_draft"]
 NotifyChannel = Literal["email", "telegram", "slack"]
 AIProvider = Literal["gemini", "claude"]
+
+
+def default_brand_automation_mode(approval_mode: ApprovalMode) -> BrandAutomationMode:
+    """Map legacy global APPROVAL_MODE to per-brand automation_mode defaults."""
+    if approval_mode == "postiz_draft":
+        return "postiz_draft"
+    return "approval_required"
 
 
 class Settings(BaseSettings):
@@ -35,6 +45,9 @@ class Settings(BaseSettings):
     approval_link_hours: int = Field(default=72, ge=1, le=720)
     admin_email: EmailStr
     admin_password: SecretStr
+    # Machine auth for Postiz Nest proxy (and other service callers).
+    # Prefer SIDECAR_SERVICE_TOKEN; STATIC_API_KEY remains as a legacy alias.
+    sidecar_service_token: SecretStr | None = None
     static_api_key: SecretStr | None = None
     login_rate_limit_per_minute: int = Field(default=10, ge=1, le=1000)
 
@@ -51,6 +64,9 @@ class Settings(BaseSettings):
     postiz_enabled: bool = False
     google_credentials_file: str = "/run/secrets/google.json"
     drive_poll_seconds: int = Field(default=60, ge=5, le=86400)
+    # When false, the worker skips Inbox polling; use POST /drive/sync-now or
+    # POST /brands/{id}/run for manual/docs-driven dry runs.
+    worker_ingest_enabled: bool = True
     max_media_bytes: int = Field(default=150 * 1024 * 1024, ge=1024)
 
     postiz_base_url: str = "http://host.docker.internal:4007/api/public/v1"
@@ -58,8 +74,13 @@ class Settings(BaseSettings):
     postiz_api_key: SecretStr
     postiz_create_post_max_per_hour: int = Field(default=30, ge=1, le=10000)
 
+    # Deployment default for new brands only; process/submit branch on Brand.automation_mode.
     approval_mode: ApprovalMode = "postiz_draft"
     notify_channel: NotifyChannel = "email"
+
+    @property
+    def brand_automation_mode_default(self) -> BrandAutomationMode:
+        return default_brand_automation_mode(self.approval_mode)
 
     smtp_host: str = ""
     smtp_port: int = Field(default=587, ge=1, le=65535)

@@ -147,6 +147,7 @@ async def test_gemini_generate_captions_returns_structured_payload() -> None:
     payload = GeneratedCaptionsPayload(
         caption_facebook="Fresh coffee in Nairobi #Brand",
         caption_instagram="Fresh coffee in Nairobi #Brand #Nairobi",
+        caption_bluesky="Handcrafted for Nairobi #SavannaCraft",
     )
     fake_resp = SimpleNamespace(
         parsed=payload,

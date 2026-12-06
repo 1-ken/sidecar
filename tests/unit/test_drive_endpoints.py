@@ -6,14 +6,16 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import pytest
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.deps import get_db_session
+from app.drive.service import _probe_brand_folders
 from app.integrations.ai import (
     CaptionGenerationResult,
     GeneratedCaptionsPayload,
@@ -22,6 +24,9 @@ from app.integrations.ai import (
 )
 from app.integrations.drive import (
     DriveRemoteFile,
+    DriveTransientError,
+    GoogleDriveClient,
+    _map_transport_error,
     extract_drive_folder_id,
     inspect_drive_credentials_file,
     is_placeholder_folder_id,
@@ -75,9 +80,161 @@ class _DummyAI:
             captions=GeneratedCaptionsPayload(
                 caption_facebook="Handcrafted tote #SavannaCraft",
                 caption_instagram="Handcrafted tote #SavannaCraft #Nairobi",
+                caption_bluesky="Handcrafted for Nairobi #SavannaCraft",
             ),
             usage=TokenUsage(input_tokens=150, output_tokens=40),
         )
+
+
+def test_map_transport_error_wraps_connection_refused() -> None:
+    mapped = _map_transport_error(
+        ConnectionRefusedError(111, "Connection refused"),
+        "list_folder_media",
+    )
+    assert isinstance(mapped, DriveTransientError)
+    assert "transport error" in str(mapped)
+    assert "list_folder_media" in str(mapped)
+
+
+def test_list_folder_sync_maps_connection_refused_to_transient(
+    tmp_path: Path,
+) -> None:
+    cred_file = tmp_path / "google.json"
+    cred_file.write_text(
+        json.dumps(
+            {
+                "type": "service_account",
+                "project_id": "demo",
+                "client_email": "bot@demo.iam.gserviceaccount.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = GoogleDriveClient(credentials_file=str(cred_file))
+
+    class _BoomService:
+        def files(self) -> object:
+            return self
+
+        def list(self, **_kwargs: object) -> object:
+            return self
+
+        def execute(self) -> object:
+            raise ConnectionRefusedError(111, "Connection refused")
+
+    with (
+        patch.object(client, "_build_service", return_value=_BoomService()),
+        pytest.raises(DriveTransientError, match="transport error"),
+    ):
+        client._list_folder_sync("1InboxId")
+
+
+async def test_probe_brand_folders_soft_fails_on_connection_refused() -> None:
+    class _RefusedDrive:
+        async def list_folder_media(self, folder_id: str) -> list[DriveRemoteFile]:
+            _ = folder_id
+            raise ConnectionRefusedError(111, "Connection refused")
+
+    inbox_ok, inbox_count, proc_ok, err = await _probe_brand_folders(
+        _RefusedDrive(),  # type: ignore[arg-type]
+        inbox_folder_id="1InboxId",
+        processed_folder_id="1ProcessedId",
+    )
+    assert inbox_ok is False
+    assert inbox_count is None
+    assert proc_ok is False
+    assert err is not None
+    assert "Inbox folder check failed" in err
+    assert "Connection refused" in err
+
+
+async def test_drive_status_soft_fails_when_list_raises_transient(
+    tmp_path: Path,
+) -> None:
+    cred_file = tmp_path / "google.json"
+    cred_file.write_text(
+        json.dumps(
+            {
+                "type": "service_account",
+                "project_id": "social-proj",
+                "client_email": "drive-sa@social-proj.iam.gserviceaccount.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = Settings(
+        app_env="dev",
+        log_level="WARNING",
+        database_url="postgresql+psycopg://app:pw@localhost:5432/sidecar",
+        jwt_secret=SecretStr("drive-test-jwt-secret-key-at-least-32chars"),
+        admin_email="admin@example.com",
+        admin_password=SecretStr("admin-password-123"),
+        gemini_api_key=SecretStr("gemini-key"),
+        google_credentials_file=str(cred_file),
+        drive_enabled=True,
+        postiz_enabled=False,
+    )
+
+    fake_brand = SimpleNamespace(
+        id=uuid.uuid4(),
+        slug="savanna-craft",
+        name="Savanna Craft",
+        drive_inbox_folder_id="1InboxId",
+        drive_processed_folder_id="1ProcessedId",
+        guide={
+            "voice": "friendly",
+            "banned_words": [],
+            "hashtags": {"always": ["#SavannaCraft"], "pool": []},
+            "emoji_rules": "",
+            "cta_patterns": [],
+            "examples": [],
+        },
+        is_active=True,
+    )
+
+    class _FailingDrive:
+        async def list_folder_media(self, folder_id: str) -> list[DriveRemoteFile]:
+            _ = folder_id
+            raise DriveTransientError(
+                "Transient Google Drive transport error during list_folder_media: "
+                "[Errno 111] Connection refused"
+            )
+
+    failing_drive = _FailingDrive()
+    dummy_ai = _DummyAI()
+
+    async def _fake_db() -> AsyncIterator[AsyncSession]:
+        session = AsyncMock(spec=AsyncSession)
+        scalars_mock = MagicMock()
+        scalars_mock.all.return_value = [fake_brand]
+        exec_result = MagicMock()
+        exec_result.scalars.return_value = scalars_mock
+        exec_result.scalar_one_or_none.return_value = fake_brand
+        session.execute = AsyncMock(return_value=exec_result)
+        yield session
+
+    app = create_app(
+        cfg,
+        drive_client=failing_drive,  # type: ignore[arg-type]
+        media_analyzer=dummy_ai,
+        caption_writer=dummy_ai,
+    )
+    app.dependency_overrides[get_settings] = lambda: cfg
+    app.dependency_overrides[get_db_session] = _fake_db
+    app.state.drive_client = failing_drive
+    app.state.media_analyzer = dummy_ai
+    app.state.caption_writer = dummy_ai
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        status_resp = await client.get("/api/v1/drive/status")
+        assert status_resp.status_code == 200
+        status_body = status_resp.json()
+        brand = status_body["brands"][0]
+        assert brand["inbox_reachable"] is False
+        assert brand["processed_reachable"] is False
+        assert "Inbox folder check failed" in brand["error"]
+        assert "Connection refused" in brand["error"]
 
 
 def test_extract_drive_folder_id_handles_urls_and_raw_ids() -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Form, Query, Request, status
@@ -16,12 +17,14 @@ from app.core.deps import (
 )
 from app.drive.schemas import (
     DriveFoldersUpdateResponse,
+    DrivePublishNowResponse,
     DriveStatusResponse,
     DriveSyncNowResponse,
 )
 from app.drive.service import (
     configure_brand_drive_folders,
     get_drive_status,
+    run_drive_publish_now,
     run_drive_sync_now,
 )
 
@@ -94,7 +97,7 @@ async def configure_drive_folders_route(
     "/sync-now",
     response_model=DriveSyncNowResponse,
     status_code=status.HTTP_200_OK,
-    summary="Poll Google Drive Inbox now, analyze media, move to Processed, and generate captions",
+    summary="Sync one brand Inbox: analyze + caption, then schedule (auto) or leave pending",
 )
 async def drive_sync_now_route(
     _user: PlaygroundUser,
@@ -105,16 +108,42 @@ async def drive_sync_now_route(
     postiz: PostizClientDep,
     notifier: NotifierDep,
     settings: CurrentSettings,
+    brand_id: Annotated[uuid.UUID, Query(description="Sidecar brand to sync")],
     max_items: Annotated[int, Query(ge=1, le=20)] = 5,
 ) -> DriveSyncNowResponse:
     session_maker = request.app.state.session_maker
     return await run_drive_sync_now(
         session_maker,
+        brand_id=brand_id,
         drive=drive,
         analyzer=analyzer,
         caption_writer=caption_writer,
         postiz=postiz,
         notifier=notifier,
+        settings=settings,
+        max_items=max_items,
+    )
+
+
+@router.post(
+    "/publish-now",
+    response_model=DrivePublishNowResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Publish one brand's pending assets using channel find-slot (no fixed +5m offset)",
+)
+async def drive_publish_now_route(
+    _user: PlaygroundUser,
+    request: Request,
+    postiz: PostizClientDep,
+    settings: CurrentSettings,
+    brand_id: Annotated[uuid.UUID, Query(description="Sidecar brand to publish")],
+    max_items: Annotated[int, Query(ge=1, le=20)] = 5,
+) -> DrivePublishNowResponse:
+    session_maker = request.app.state.session_maker
+    return await run_drive_publish_now(
+        session_maker,
+        brand_id=brand_id,
+        postiz=postiz,
         settings=settings,
         max_items=max_items,
     )

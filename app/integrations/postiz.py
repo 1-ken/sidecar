@@ -73,6 +73,12 @@ class PostizCustomerRef(BaseModel):
     name: str
 
 
+class PostizPostingTime(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    time: int
+
+
 class PostizIntegrationItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -82,14 +88,17 @@ class PostizIntegrationItem(BaseModel):
     picture: str | None = None
     disabled: bool = False
     profile: str | None = None
+    postingTimes: list[PostizPostingTime] = Field(default_factory=list)
     customer: PostizCustomerRef | None = None
 
     @property
-    def mapped_platform(self) -> Literal["facebook", "instagram"] | None:
+    def mapped_platform(self) -> Literal["facebook", "instagram", "bluesky"] | None:
         if self.identifier == "facebook":
             return "facebook"
         if self.identifier in ("instagram", "instagram-standalone"):
             return "instagram"
+        if self.identifier == "bluesky":
+            return "bluesky"
         return None
 
 
@@ -139,8 +148,16 @@ class InstagramSettings(BaseModel):
     made_with_ai: bool | None = None
 
 
+class BlueskySettings(BaseModel):
+    """Verified against Postiz EmptySettings for bluesky (all.providers.settings.ts)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    type_discriminator: Literal["bluesky"] = Field(default="bluesky", alias="__type")
+
+
 ProviderSettings = Annotated[
-    FacebookSettings | InstagramSettings,
+    FacebookSettings | InstagramSettings | BlueskySettings,
     Field(discriminator="type_discriminator"),
 ]
 
@@ -157,7 +174,7 @@ class PostizPostValueItem(BaseModel):
 class PostizChannelPostInput(BaseModel):
     integration: PostizIntegrationRef
     value: list[PostizPostValueItem]
-    settings: FacebookSettings | InstagramSettings
+    settings: FacebookSettings | InstagramSettings | BlueskySettings
 
 
 class PostizTagInput(BaseModel):
@@ -338,6 +355,24 @@ class PostizClient:
         data = response.json()
         return bool(isinstance(data, dict) and data.get("connected") is True)
 
+    async def notify_pending_approval(
+        self,
+        *,
+        brand_id: str,
+        asset_id: str,
+        filename: str,
+    ) -> None:
+        """Create a Postiz in-app notification for a pending Drive asset."""
+        await self._request(
+            "POST",
+            "/sidecar/pending-approval",
+            json={
+                "brand_id": brand_id,
+                "asset_id": asset_id,
+                "filename": filename,
+            },
+        )
+
     @retry(
         retry=retry_if_exception(_is_non_ambiguous_transient),
         stop=stop_after_attempt(3),
@@ -351,6 +386,16 @@ class PostizClient:
         if not isinstance(payload, list):
             raise PostizPermanentError("Unexpected non-list response from GET /integrations")
         return [PostizIntegrationItem.model_validate(item) for item in payload]
+
+    async def get_integration_timeslots(self, integration_id: str) -> list[PostizPostingTime]:
+        """Return configured posting time slots (minutes from midnight) for an integration."""
+        integrations = await self.list_integrations()
+        for item in integrations:
+            if item.id == integration_id:
+                return list(item.postingTimes)
+        raise PostizPermanentError(
+            f"Integration '{integration_id}' not found when fetching posting times"
+        )
 
     @retry(
         retry=retry_if_exception(_is_non_ambiguous_transient),
@@ -422,6 +467,36 @@ class PostizClient:
                 return
             raise
 
+    @retry(
+        retry=retry_if_exception(_is_non_ambiguous_transient),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=0.5, min=0.5, max=4.0),
+        reraise=True,
+    )
+    async def find_slot(self, integration_id: str) -> datetime:
+        """Fetch the next free scheduled datetime from Postiz for an integration."""
+        response = await self._request("GET", f"/find-slot/{integration_id}")
+        data = response.json()
+        if not isinstance(data, dict) or "date" not in data:
+            raise PostizPermanentError(
+                "Unexpected response from GET /find-slot/:id (missing 'date')"
+            )
+        raw_date = data["date"]
+        if not isinstance(raw_date, str) or not raw_date.strip():
+            raise PostizPermanentError(
+                "Unexpected response from GET /find-slot/:id (empty 'date')"
+            )
+        try:
+            normalized = raw_date.replace("Z", "+00:00")
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise PostizPermanentError(
+                f"Invalid date from GET /find-slot/:id: {raw_date}"
+            ) from exc
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+
     async def _post_create_once(
         self,
         request_body: PostizCreatePostRequest,
@@ -469,7 +544,7 @@ class PostizClient:
         integration_id: str,
         content: str,
         media: list[PostizMediaRef],
-        settings: FacebookSettings | InstagramSettings,
+        settings: FacebookSettings | InstagramSettings | BlueskySettings,
         max_attempts: int = 3,
     ) -> str:
         """

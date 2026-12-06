@@ -160,7 +160,7 @@ UUID primary keys, `created_at` / `updated_at` (timestamptz, UTC), indexes on al
 
 **users**: id, email (unique), password_hash, is_active.
 
-**brands**: id, name, slug (unique), `guide` (JSONB, validated by a Pydantic model), drive_inbox_folder_id, drive_processed_folder_id, is_active.
+**brands**: id, name, slug (unique), `guide` (JSONB, validated by a Pydantic model), drive_inbox_folder_id, drive_processed_folder_id, is_active, `automation_mode` (`approval_required` | `auto_schedule` | `postiz_draft`), `daily_run_time` (HH:MM or null for continuous poll), `timezone` (IANA), `last_run_at` (timestamptz, last daily/manual ingest).
 
 ```json
 {
@@ -173,7 +173,7 @@ UUID primary keys, `created_at` / `updated_at` (timestamptz, UTC), indexes on al
 }
 ```
 
-**brand_channels**: id, brand_id, platform (`facebook` | `instagram`), postiz_integration_id (from `GET /integrations`), is_active. Unique on (brand_id, platform).
+**brand_channels**: id, brand_id, platform (`facebook` | `instagram` | `bluesky`), postiz_integration_id (from `GET /integrations`), is_active. Unique on (brand_id, platform). Up to 3 channels per brand.
 
 **assets**: id, brand_id, drive_file_id (unique per brand), filename, mime_type, media_type (`image` | `video`), intent (JSONB: campaign, CTA, target date parsed from filename), `analysis` (text), `postiz_media` (JSONB: id + path returned by upload), `status`, `error`, approved_by, approved_at.
 
@@ -242,20 +242,28 @@ Notes:
 
 ---
 
-## 8. Approval design
+## 8. Approval / automation design
 
-Two modes, set by `APPROVAL_MODE`. Implement `postiz_draft` first.
+Per-brand `Brand.automation_mode` (not the global env) controls handoff after captions. Global `APPROVAL_MODE` is only the **default for new brands** (`postiz_draft` → `postiz_draft`, `sidecar` → `approval_required`).
 
-**`postiz_draft` (default)**
+**`postiz_draft`**
 1. After captions pass checks, create one Postiz post per platform with `type: "draft"`.
 2. Notify the team ("New draft for {brand}: {filename}") with a link to Postiz.
 3. A human edits, schedules or deletes the draft in Postiz.
-4. Asset status becomes `submitted`; the sync job later records outcomes. **Verify** in the Postiz UI that drafts can be edited and scheduled before relying on this.
+4. Asset status becomes `submitted`; the sync job later records outcomes.
 
-**`sidecar` (phase 2)**
+**`approval_required`**
 1. Asset sits in `pending_approval`; the notifier sends captions with Approve / Reject links (signed, single-use, expiring).
 2. `POST /assets/{id}/approve` (optionally with edited captions and a `scheduled_for`) enqueues submission.
-3. The submit job creates the Postiz post with `type: "schedule"` (or `now`).
+3. If `scheduled_for` is omitted, resolve via filename intent → AI `suggested_post_time` + Postiz `GET /find-slot/:id` → fallback.
+4. The submit job creates the Postiz post with `type: "schedule"` (or `now`).
+
+**`auto_schedule`**
+1. Skip human gate: captions + asset become `approved`.
+2. Resolve publish time (filename intent → AI suggestion reconciled with `GET /find-slot/:id` → fallback).
+3. Submit immediately via Postiz `type: "schedule"` (reuse uploaded `postiz_media`; never double-upload).
+
+**Daily Drive pickup:** brands with `daily_run_time` (HH:MM in `timezone`) ingest once per brand-local day after that time; `daily_run_time=null` keeps continuous polling. `POST /brands/{id}/run` forces ingest and counts as today's run.
 
 The `Notifier` is an interface (`send(brand, asset, captions, links)`) with email first; Telegram, Slack and WhatsApp can follow without touching the workflow.
 
@@ -269,8 +277,9 @@ Base `/api/v1`. All routes except `/health`, `/ready`, `/auth/login` and signed 
 |---|---|---|
 | GET | `/health`, `/ready` | Liveness / readiness (DB + Postiz reachable) |
 | POST | `/auth/login` | Credentials → JWT |
-| GET, POST | `/brands` | List / create |
-| GET, PATCH | `/brands/{id}` | Read / update (incl. guide) |
+| GET, POST | `/brands` | List / create (incl. automation_mode, daily_run_time, timezone) |
+| GET, PATCH | `/brands/{id}` | Read / update (incl. guide + automation settings) |
+| POST | `/brands/{id}/run` | Force Drive ingest + process for one brand |
 | GET | `/brands/{id}/postiz-channels` | Proxy `GET /integrations` to help map channels |
 | PUT | `/brands/{id}/channels` | Map platform → postiz_integration_id |
 | GET | `/assets` | List; filters `brand_id`, `status`; paginated |
@@ -376,6 +385,17 @@ Compose services: `sidecar-db` (Postgres 16 with healthcheck), `api` (`depends_o
 **M6: Sidecar approval (phase 2)**: approve/reject/edit via API and signed links; approved assets are scheduled in Postiz; failures end in `failed` with a readable error and working `/retry`; ambiguous timeouts never double-post.
 
 **M7: Sync + video**: sync job records outcomes; ffmpeg frame extraction feeds analysis; a video publishes end to end through Postiz.
+
+**M8: Per-brand automation**: `automation_mode` + `daily_run_time`/`timezone`/`last_run_at` on brands; `POST /brands/{id}/run`; `auto_schedule` uses Postiz `find-slot` + AI `suggested_post_time`; process branches on brand mode (not global env).
+
+---
+
+### Live smoke checklist (M8)
+
+1. Map Postiz FB/IG channels on a brand; set `automation_mode=auto_schedule` and `daily_run_time` ~1 minute ahead (brand TZ).
+2. Drop an image in the Drive Inbox; watch worker: ingest → analyze → caption → find-slot → `POST /posts` `type=schedule`.
+3. Confirm the post on the Postiz calendar UI.
+4. Second brand with `approval_required`: captions stop at `pending_approval` until approve.
 
 ---
 

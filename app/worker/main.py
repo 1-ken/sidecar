@@ -63,15 +63,27 @@ async def run_worker(settings: Settings | None = None) -> None:
     notifier = build_notifier(cfg)
 
     scheduler = AsyncIOScheduler(timezone="UTC")
-    scheduler.add_job(
-        run_ingest_cycle,
-        "interval",
-        seconds=cfg.drive_poll_seconds,
-        kwargs={"session_maker": session_maker, "drive": drive_client},
-        id="ingest",
-        max_instances=1,
-        coalesce=True,
-    )
+    # DRIVE_POLL_SECONDS is the ingest-gate tick. Brands with daily_run_time only
+    # ingest when local time crosses that window (and once per brand-local day);
+    # brands with daily_run_time=None still poll every tick.
+    # Set WORKER_INGEST_ENABLED=false for OpenAPI dry-runs so files stay in Inbox
+    # until POST /drive/sync-now (force=True) or POST /brands/{id}/run.
+    if cfg.worker_ingest_enabled and cfg.drive_enabled:
+        scheduler.add_job(
+            run_ingest_cycle,
+            "interval",
+            seconds=cfg.drive_poll_seconds,
+            kwargs={"session_maker": session_maker, "drive": drive_client},
+            id="ingest",
+            max_instances=1,
+            coalesce=True,
+        )
+    else:
+        logger.info(
+            "worker_ingest_disabled",
+            worker_ingest_enabled=cfg.worker_ingest_enabled,
+            drive_enabled=cfg.drive_enabled,
+        )
     scheduler.add_job(
         run_process_cycle,
         "interval",

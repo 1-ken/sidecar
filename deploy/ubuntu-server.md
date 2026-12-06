@@ -38,6 +38,23 @@ Runs the prebuilt `ghcr.io/gitroomhq/postiz-app:latest` image (`:4007` → `:500
 
 ---
 
+## Sidecar automation smoke (after stack is up)
+
+1. In Postiz UI, connect test Facebook Page + Instagram; copy integration IDs.
+2. Sidecar: create/update brand with `automation_mode`, `daily_run_time` (HH:MM), `timezone`, Drive folders shared to the service account, and `PUT /brands/{id}/channels`.
+3. `auto_schedule`: drop an image in Inbox before/at `daily_run_time` (or `POST /brands/{id}/run`) → confirm scheduled post on Postiz calendar.
+4. `approval_required`: same drop → asset stays `pending_approval` until approve → then Postiz schedule.
+
+### Bluesky (low-setup) E2E
+
+Prefer Bluesky for local smoke (app password, no Meta OAuth). Full copy-paste guide:
+
+→ [`docs/e2e-bluesky.md`](../docs/e2e-bluesky.md)
+
+Summary: `./dev-setup.sh --all --all-queues` in `postiz-app`, then `./run.sh up` in `sidecar` (not `--with-sidecar`), map `platform: bluesky`, drop an image, `POST /brands/{id}/run`.
+
+---
+
 ## Public HTTPS Reverse Proxy on Ubuntu VPS (Caddy)
 
 Meta OAuth callbacks and Instagram Graph API media URL fetches require public HTTPS:

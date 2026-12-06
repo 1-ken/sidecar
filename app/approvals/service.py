@@ -22,7 +22,11 @@ from app.assets.state import (
     Platform,
     assert_transition,
 )
-from app.assets.validation import FACEBOOK_MAX_CHARS, INSTAGRAM_MAX_CHARS
+from app.assets.validation import (
+    BLUESKY_MAX_CHARS,
+    FACEBOOK_MAX_CHARS,
+    INSTAGRAM_MAX_CHARS,
+)
 from app.core.config import Settings
 from app.core.errors import ConflictError, NotFoundError, ValidationDomainError
 from app.core.security import decode_approval_action_token
@@ -41,7 +45,12 @@ def _validate_edited_length(platform: Platform, text: str) -> str:
     stripped = text.strip()
     if not stripped:
         raise ValidationDomainError(f"{platform.value} caption must not be empty")
-    max_len = FACEBOOK_MAX_CHARS if platform == Platform.FACEBOOK else INSTAGRAM_MAX_CHARS
+    if platform == Platform.FACEBOOK:
+        max_len = FACEBOOK_MAX_CHARS
+    elif platform == Platform.BLUESKY:
+        max_len = BLUESKY_MAX_CHARS
+    else:
+        max_len = INSTAGRAM_MAX_CHARS
     if len(stripped) > max_len:
         raise ValidationDomainError(
             f"{platform.value} caption length ({len(stripped)}) exceeds maximum {max_len}"
@@ -93,6 +102,11 @@ async def approve_asset(
     approved_by_user_id: uuid.UUID | None,
 ) -> Asset:
     """Approve a `pending_approval` asset (optionally updating captions and `scheduled_for`)."""
+    if payload.scheduled_for is None and not payload.use_channel_timeslot:
+        raise ValidationDomainError(
+            "Provide scheduled_for for a manual time, or set use_channel_timeslot=true"
+        )
+
     asset = await get_asset_or_404(session, asset_id)
     asset.status = assert_transition(asset.status, AssetStatus.APPROVED).value
     asset.approved_by = approved_by_user_id
@@ -112,6 +126,9 @@ async def approve_asset(
         cap.error = None
         if payload.scheduled_for is not None:
             cap.scheduled_for = payload.scheduled_for
+        elif payload.use_channel_timeslot:
+            # Clear any stale time so submit resolves via find-slot.
+            cap.scheduled_for = None
 
     session.add(
         JobEvent(
@@ -124,6 +141,8 @@ async def approve_asset(
                 "scheduled_for": (
                     payload.scheduled_for.isoformat() if payload.scheduled_for else None
                 ),
+                "use_channel_timeslot": payload.use_channel_timeslot
+                and payload.scheduled_for is None,
             },
         )
     )

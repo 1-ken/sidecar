@@ -46,6 +46,7 @@ async def test_claude_client_analyze_and_generate_captions(tmp_path: Path) -> No
     parsed_payload = GeneratedCaptionsPayload(
         caption_facebook="Step into coastal comfort #LamuWalk",
         caption_instagram="Coastal comfort ✨ #LamuWalk #Kenya",
+        caption_bluesky="Handcrafted for Nairobi #SavannaCraft",
     )
     fake_async_anthropic.messages.parse = AsyncMock(
         return_value=SimpleNamespace(

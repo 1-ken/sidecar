@@ -2,27 +2,32 @@ from __future__ import annotations
 
 import asyncio
 import re
+import uuid
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.approvals.notifier import Notifier
+from app.approvals.schemas import ApproveAssetRequest
+from app.approvals.service import approve_asset
 from app.assets.models import Asset, Caption
-from app.assets.state import Platform
+from app.assets.state import AssetStatus, Platform
 from app.brands.models import Brand
 from app.brands.schemas import BrandGuide, HashtagRules
 from app.core.config import Settings
-from app.core.errors import ValidationDomainError
+from app.core.errors import NotFoundError, ValidationDomainError
 from app.drive.schemas import (
     BrandDriveStatus,
     DriveFoldersUpdateResponse,
+    DrivePublishNowResponse,
     DriveStatusResponse,
     DriveSyncNowResponse,
     SyncedDriveAssetRead,
 )
+
 from app.integrations.ai import CaptionWriter, MediaAnalyzer
 from app.integrations.drive import (
-    DriveError,
     DriveGateway,
     extract_drive_folder_id,
     inspect_drive_credentials_file,
@@ -57,12 +62,12 @@ async def _probe_brand_folders(
         )
     try:
         inbox_files = await drive.list_folder_media(inbox_folder_id)
-    except DriveError as exc:
+    except Exception as exc:
         return False, None, False, f"Inbox folder check failed: {exc}"
 
     try:
         await drive.list_folder_media(processed_folder_id)
-    except DriveError as exc:
+    except Exception as exc:
         return True, len(inbox_files), False, f"Processed folder check failed: {exc}"
 
     return True, len(inbox_files), True, None
@@ -219,9 +224,175 @@ async def configure_brand_drive_folders(
     )
 
 
+def _summary_from_asset_and_captions(
+    asset: Asset,
+    caps: list[Caption],
+) -> SyncedDriveAssetRead:
+    fb_text: str | None = None
+    ig_text: str | None = None
+    bsky_text: str | None = None
+    scheduled_for = None
+    postiz_post_id: str | None = None
+    latest_ver = caps[0].version if caps else None
+    preferred_cap: Caption | None = None
+    for cap in caps:
+        if cap.version != latest_ver:
+            continue
+        if cap.platform == Platform.FACEBOOK.value and fb_text is None:
+            fb_text = cap.text
+            preferred_cap = preferred_cap or cap
+        elif cap.platform == Platform.INSTAGRAM.value and ig_text is None:
+            ig_text = cap.text
+            preferred_cap = preferred_cap or cap
+        elif cap.platform == Platform.BLUESKY.value and bsky_text is None:
+            bsky_text = cap.text
+            # Prefer Bluesky schedule/post id when that channel is mapped.
+            preferred_cap = cap
+    if preferred_cap is not None:
+        scheduled_for = preferred_cap.scheduled_for
+        postiz_post_id = preferred_cap.postiz_post_id
+    return SyncedDriveAssetRead(
+        asset_id=asset.id,
+        brand_id=asset.brand_id,
+        filename=asset.filename,
+        drive_file_id=asset.drive_file_id,
+        media_type=asset.media_type,
+        status=asset.status,
+        analysis=asset.analysis,
+        caption_facebook=fb_text,
+        caption_instagram=ig_text,
+        caption_bluesky=bsky_text,
+        scheduled_for=scheduled_for,
+        postiz_post_id=postiz_post_id,
+        error=asset.error,
+        updated_at=asset.updated_at,
+    )
+
+
+async def _load_asset_summary(
+    session: AsyncSession,
+    asset: Asset,
+) -> SyncedDriveAssetRead:
+    caps = (
+        (
+            await session.execute(
+                select(Caption)
+                .where(Caption.asset_id == asset.id)
+                .order_by(Caption.version.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return _summary_from_asset_and_captions(asset, list(caps))
+
+
+async def _recent_asset_summaries(
+    session: AsyncSession,
+    *,
+    max_items: int,
+    status_filter: str | None = None,
+    brand_id: uuid.UUID | None = None,
+) -> list[SyncedDriveAssetRead]:
+    stmt = select(Asset)
+    if brand_id is not None:
+        stmt = stmt.where(Asset.brand_id == brand_id)
+    if status_filter is not None:
+        stmt = stmt.where(Asset.status == status_filter)
+    stmt = stmt.order_by(Asset.updated_at.desc()).limit(max_items)
+    assets = (await session.execute(stmt)).scalars().all()
+    return [await _load_asset_summary(session, asset) for asset in assets]
+
+
+async def _approve_and_submit_pending(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    postiz: PostizClient,
+    max_items: int,
+    brand_id: uuid.UUID | None = None,
+    scheduled_for: datetime | None = None,
+) -> tuple[int, int, list[uuid.UUID]]:
+    """
+    Approve pending_approval assets and submit.
+
+    When scheduled_for is None, submit resolves via channel find-slot /
+    resolve_schedule_datetime (no hardcoded +5m offset).
+    """
+    from app.worker.jobs.submit import submit_approved_asset
+
+    async with session_maker() as session:
+        stmt = (
+            select(Asset.id)
+            .where(Asset.status == AssetStatus.PENDING_APPROVAL.value)
+            .order_by(Asset.updated_at.asc())
+            .limit(max_items)
+        )
+        if brand_id is not None:
+            stmt = stmt.where(Asset.brand_id == brand_id)
+        pending_ids = list((await session.execute(stmt)).scalars().all())
+
+    approved = 0
+    submitted = 0
+    touched_ids: list[uuid.UUID] = []
+    for asset_id in pending_ids:
+        async with session_maker() as session:
+            await approve_asset(
+                session,
+                asset_id=asset_id,
+                payload=ApproveAssetRequest(scheduled_for=scheduled_for),
+                approved_by_user_id=None,
+            )
+            approved += 1
+            touched_ids.append(asset_id)
+        if await submit_approved_asset(
+            session_maker,
+            asset_id=asset_id,
+            postiz=postiz,
+        ):
+            submitted += 1
+    return approved, submitted, touched_ids
+
+
+async def _require_active_brand(
+    session_maker: async_sessionmaker[AsyncSession],
+    brand_id: uuid.UUID,
+) -> Brand:
+    async with session_maker() as session:
+        brand = (
+            await session.execute(select(Brand).where(Brand.id == brand_id))
+        ).scalar_one_or_none()
+        if brand is None:
+            raise NotFoundError(f"Brand '{brand_id}' not found")
+        if not brand.is_active:
+            raise ValidationDomainError(f"Brand '{brand.slug}' is not active")
+        return brand
+
+
+async def _summaries_for_ids(
+    session_maker: async_sessionmaker[AsyncSession],
+    asset_ids: list[uuid.UUID],
+) -> list[SyncedDriveAssetRead]:
+    if not asset_ids:
+        return []
+    async with session_maker() as session:
+        assets = (
+            (
+                await session.execute(
+                    select(Asset)
+                    .where(Asset.id.in_(asset_ids))
+                    .order_by(Asset.updated_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [await _load_asset_summary(session, asset) for asset in assets]
+
+
 async def run_drive_sync_now(
     session_maker: async_sessionmaker[AsyncSession],
     *,
+    brand_id: uuid.UUID,
     drive: DriveGateway,
     analyzer: MediaAnalyzer,
     caption_writer: CaptionWriter,
@@ -230,70 +401,77 @@ async def run_drive_sync_now(
     settings: Settings,
     max_items: int = 5,
 ) -> DriveSyncNowResponse:
-    ingested = await run_ingest_cycle(session_maker, drive=drive)
+    """
+    Brand-scoped Inbox sync: ingest → analyze → caption → schedule/approve.
+
+    auto_schedule: process without defer_publish so find-slot handoff runs once.
+    approval_required: leave assets pending for UI approve (slot or manual time).
+    """
+    brand = await _require_active_brand(session_maker, brand_id)
+    use_auto_schedule = brand.automation_mode == "auto_schedule"
+
+    # force=True so docs/manual sync still runs when brands use daily_run_time
+    ingested = await run_ingest_cycle(
+        session_maker,
+        drive=drive,
+        brand_id=brand_id,
+        force=True,
+    )
+    active_postiz = postiz if settings.postiz_enabled else None
     processed = await run_process_cycle(
         session_maker,
         drive=drive,
         analyzer=analyzer,
         caption_writer=caption_writer,
-        postiz=postiz if settings.postiz_enabled else None,
+        postiz=active_postiz,
         notifier=notifier,
         settings=settings,
         max_items=max_items,
+        defer_publish=not use_auto_schedule,
+        brand_id=brand_id,
     )
 
+    # approval_required: do not auto-approve; UI chooses slot or manual time.
     async with session_maker() as session:
-        assets = (
-            (
-                await session.execute(
-                    select(Asset).order_by(Asset.updated_at.desc()).limit(max_items)
-                )
-            )
-            .scalars()
-            .all()
+        summaries = await _recent_asset_summaries(
+            session,
+            max_items=max_items,
+            brand_id=brand_id,
         )
-        summaries: list[SyncedDriveAssetRead] = []
-        for asset in assets:
-            caps = (
-                (
-                    await session.execute(
-                        select(Caption)
-                        .where(Caption.asset_id == asset.id)
-                        .order_by(Caption.version.desc())
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            fb_text: str | None = None
-            ig_text: str | None = None
-            latest_ver = caps[0].version if caps else None
-            for cap in caps:
-                if cap.version != latest_ver:
-                    continue
-                if cap.platform == Platform.FACEBOOK.value and fb_text is None:
-                    fb_text = cap.text
-                elif cap.platform == Platform.INSTAGRAM.value and ig_text is None:
-                    ig_text = cap.text
-
-            summaries.append(
-                SyncedDriveAssetRead(
-                    asset_id=asset.id,
-                    brand_id=asset.brand_id,
-                    filename=asset.filename,
-                    drive_file_id=asset.drive_file_id,
-                    media_type=asset.media_type,
-                    status=asset.status,
-                    analysis=asset.analysis,
-                    caption_facebook=fb_text,
-                    caption_instagram=ig_text,
-                    error=asset.error,
-                    updated_at=asset.updated_at,
-                )
-            )
 
     return DriveSyncNowResponse(
         ingested_count=ingested,
         processed_count=processed,
+        approved_count=0,
+        submitted_count=0,
+        assets=summaries,
+    )
+
+
+async def run_drive_publish_now(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    brand_id: uuid.UUID,
+    postiz: PostizClient,
+    settings: Settings,
+    max_items: int = 5,
+) -> DrivePublishNowResponse:
+    """Approve leftover pending assets for one brand; submit uses find-slot when no time set."""
+    await _require_active_brand(session_maker, brand_id)
+    if not settings.postiz_enabled:
+        return DrivePublishNowResponse(approved_count=0, submitted_count=0, assets=[])
+
+    approved, submitted, touched_ids = await _approve_and_submit_pending(
+        session_maker,
+        postiz=postiz,
+        max_items=max_items,
+        brand_id=brand_id,
+        scheduled_for=None,
+    )
+    summaries = await _summaries_for_ids(session_maker, touched_ids)
+
+    return DrivePublishNowResponse(
+        approved_count=approved,
+        submitted_count=submitted,
         assets=summaries,
     )

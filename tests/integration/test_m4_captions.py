@@ -83,27 +83,33 @@ async def test_m4_caption_guardrail_retry_regeneration_and_failure_exhaustion(
             GeneratedCaptionsPayload(
                 caption_facebook="Buy this cheap basket today!",
                 caption_instagram="Cheap deal!",
+                caption_bluesky="Handwoven beauty #KiondoCo",
             ),
             GeneratedCaptionsPayload(
                 caption_facebook="Handwoven market basket crafted for daily errands. DM us #KiondoCo",
                 caption_instagram="Handwoven beauty for sunny days ✨ DM us #KiondoCo #Nairobi",
+                caption_bluesky="Handwoven beauty #KiondoCo",
             ),
             GeneratedCaptionsPayload(
                 caption_facebook="Fresh v2 caption: carry artisan heritage everywhere. DM us #KiondoCo",
                 caption_instagram="Carry artisan heritage ✨ DM us #KiondoCo #Kenya",
+                caption_bluesky="Handwoven beauty #KiondoCo",
             ),
             # Asset 2: 3 consecutive bad outputs -> must end in 'failed'
             GeneratedCaptionsPayload(
                 caption_facebook="cheap basket",
                 caption_instagram="cheap basket",
+                caption_bluesky="Handwoven beauty #KiondoCo",
             ),
             GeneratedCaptionsPayload(
                 caption_facebook="still cheap",
                 caption_instagram="still cheap",
+                caption_bluesky="Handwoven beauty #KiondoCo",
             ),
             GeneratedCaptionsPayload(
                 caption_facebook="cheap again",
                 caption_instagram="cheap again",
+                caption_bluesky="Handwoven beauty #KiondoCo",
             ),
         ]
     )

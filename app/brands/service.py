@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from app.approvals.notifier import Notifier
 from app.assets.models import JobEvent
 from app.assets.state import EventLevel
 from app.brands.models import Brand, BrandChannel
@@ -14,9 +16,11 @@ from app.brands.schemas import (
     BrandChannelsUpdateRequest,
     BrandCreateRequest,
     BrandRead,
+    BrandRunResponse,
     BrandUpdateRequest,
     PostizChannelDiscoveryItem,
 )
+from app.core.config import Settings, default_brand_automation_mode
 from app.core.errors import (
     ConflictError,
     NotFoundError,
@@ -24,7 +28,24 @@ from app.core.errors import (
     ValidationDomainError,
 )
 from app.core.pagination import PageParams, PaginatedResponse
+from app.integrations.ai import CaptionWriter, MediaAnalyzer
+from app.integrations.drive import (
+    DriveGateway,
+    extract_drive_folder_id,
+    is_placeholder_folder_id,
+)
 from app.integrations.postiz import PostizClient, PostizError
+from app.worker.jobs.ingest import run_ingest_cycle
+from app.worker.jobs.process import run_process_cycle
+
+
+def _require_drive_folder_id(raw: str, *, field: str) -> str:
+    folder_id = extract_drive_folder_id(raw)
+    if not folder_id or is_placeholder_folder_id(folder_id):
+        raise ValidationDomainError(
+            f"{field} must be a Drive folder ID or folder URL"
+        )
+    return folder_id
 
 
 async def get_brand_or_404(session: AsyncSession, brand_id: uuid.UUID) -> Brand:
@@ -66,6 +87,8 @@ async def list_brands(
 async def create_brand(
     session: AsyncSession,
     payload: BrandCreateRequest,
+    *,
+    settings: Settings | None = None,
 ) -> BrandRead:
     existing = (
         await session.execute(select(Brand).where(Brand.slug == payload.slug))
@@ -73,13 +96,26 @@ async def create_brand(
     if existing is not None:
         raise ConflictError(f"Brand with slug '{payload.slug}' already exists")
 
+    automation_mode = payload.automation_mode
+    if "automation_mode" not in payload.model_fields_set and settings is not None:
+        automation_mode = default_brand_automation_mode(settings.approval_mode)
+
     brand = Brand(
         name=payload.name.strip(),
         slug=payload.slug,
         guide=payload.guide.model_dump(),
-        drive_inbox_folder_id=payload.drive_inbox_folder_id.strip(),
-        drive_processed_folder_id=payload.drive_processed_folder_id.strip(),
+        drive_inbox_folder_id=_require_drive_folder_id(
+            payload.drive_inbox_folder_id, field="drive_inbox_folder_id"
+        ),
+        drive_processed_folder_id=_require_drive_folder_id(
+            payload.drive_processed_folder_id, field="drive_processed_folder_id"
+        ),
         is_active=payload.is_active,
+        automation_mode=automation_mode,
+        daily_run_time=payload.daily_run_time,
+        timezone=payload.timezone,
+        use_channel_timeslots=payload.use_channel_timeslots,
+        max_media_bytes=payload.max_media_bytes,
     )
     session.add(brand)
     await session.flush()
@@ -117,11 +153,25 @@ async def update_brand(
     if payload.guide is not None:
         brand.guide = payload.guide.model_dump()
     if payload.drive_inbox_folder_id is not None:
-        brand.drive_inbox_folder_id = payload.drive_inbox_folder_id.strip()
+        brand.drive_inbox_folder_id = _require_drive_folder_id(
+            payload.drive_inbox_folder_id, field="drive_inbox_folder_id"
+        )
     if payload.drive_processed_folder_id is not None:
-        brand.drive_processed_folder_id = payload.drive_processed_folder_id.strip()
+        brand.drive_processed_folder_id = _require_drive_folder_id(
+            payload.drive_processed_folder_id, field="drive_processed_folder_id"
+        )
     if payload.is_active is not None:
         brand.is_active = payload.is_active
+    if payload.automation_mode is not None:
+        brand.automation_mode = payload.automation_mode
+    if "daily_run_time" in payload.model_fields_set:
+        brand.daily_run_time = payload.daily_run_time
+    if payload.timezone is not None:
+        brand.timezone = payload.timezone
+    if payload.use_channel_timeslots is not None:
+        brand.use_channel_timeslots = payload.use_channel_timeslots
+    if "max_media_bytes" in payload.model_fields_set:
+        brand.max_media_bytes = payload.max_media_bytes
 
     session.add(
         JobEvent(
@@ -129,7 +179,14 @@ async def update_brand(
             ref_id=brand.id,
             level=EventLevel.INFO.value,
             message=f"Updated brand '{brand.name}'",
-            payload={"slug": brand.slug},
+            payload={
+                "slug": brand.slug,
+                "automation_mode": brand.automation_mode,
+                "daily_run_time": brand.daily_run_time,
+                "timezone": brand.timezone,
+                "use_channel_timeslots": brand.use_channel_timeslots,
+                "max_media_bytes": brand.max_media_bytes,
+            },
         )
     )
     await session.commit()
@@ -247,3 +304,49 @@ async def upsert_brand_channels(
     await session.commit()
     reloaded = await get_brand_or_404(session, brand.id)
     return [BrandChannelRead.model_validate(ch) for ch in reloaded.channels]
+
+
+async def run_brand_pipeline(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    brand_id: uuid.UUID,
+    drive: DriveGateway,
+    analyzer: MediaAnalyzer,
+    caption_writer: CaptionWriter,
+    postiz: PostizClient | None,
+    notifier: Notifier | None,
+    settings: Settings,
+    max_items: int = 10,
+) -> BrandRunResponse:
+    """Force Drive ingest for one brand and process a batch of pending assets."""
+    async with session_maker() as session:
+        await get_brand_or_404(session, brand_id)
+
+    ingested = await run_ingest_cycle(
+        session_maker,
+        drive=drive,
+        brand_id=brand_id,
+        force=True,
+    )
+    processed = await run_process_cycle(
+        session_maker,
+        drive=drive,
+        analyzer=analyzer,
+        caption_writer=caption_writer,
+        postiz=postiz,
+        notifier=notifier,
+        settings=settings,
+        max_items=max_items,
+        brand_id=brand_id,
+    )
+
+    async with session_maker() as session:
+        reloaded = await get_brand_or_404(session, brand_id)
+        last_run = reloaded.last_run_at or datetime.now(UTC)
+        return BrandRunResponse(
+            brand_id=reloaded.id,
+            brand_slug=reloaded.slug,
+            ingested_count=ingested,
+            processed_count=processed,
+            last_run_at=last_run,
+        )

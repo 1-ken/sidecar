@@ -102,6 +102,7 @@ async def test_playground_generate_minimal_image_upload_no_auth_required() -> No
             GeneratedCaptionsPayload(
                 caption_facebook="Built for everyday adventures in Nairobi.",
                 caption_instagram="Built for everyday adventures in Nairobi ✨",
+                caption_bluesky="Handcrafted for Nairobi #SavannaCraft",
             )
         ]
     )
@@ -140,11 +141,13 @@ async def test_playground_generate_applies_optional_overrides_and_retries_violat
             GeneratedCaptionsPayload(
                 caption_facebook="Super cheap leather bags!",
                 caption_instagram="Super cheap leather bags!",
+                caption_bluesky="cheap bags",
             ),
             # Attempt 2 fixes both
             GeneratedCaptionsPayload(
                 caption_facebook="Timeless handcrafted leather bags. DM us #MyShop",
                 caption_instagram="Timeless handcrafted leather bags. DM us #MyShop #Kenya",
+                caption_bluesky="Timeless leather #MyShop",
             ),
         ]
     )
@@ -180,7 +183,7 @@ async def test_playground_rejects_unsupported_file_type() -> None:
     cfg = _standalone_settings()
     analyzer = _StubMediaAnalyzer()
     writer = _StubCaptionWriter(
-        [GeneratedCaptionsPayload(caption_facebook="ok", caption_instagram="ok")]
+        [GeneratedCaptionsPayload(caption_facebook="ok", caption_instagram="ok", caption_bluesky="ok #SavannaCraft")]
     )
     app = create_app(cfg, media_analyzer=analyzer, caption_writer=writer)
     app.dependency_overrides[get_settings] = lambda: cfg
@@ -203,7 +206,7 @@ async def test_ready_reports_postiz_disabled_in_standalone_mode() -> None:
     cfg = _standalone_settings()
     analyzer = _StubMediaAnalyzer()
     writer = _StubCaptionWriter(
-        [GeneratedCaptionsPayload(caption_facebook="ok", caption_instagram="ok")]
+        [GeneratedCaptionsPayload(caption_facebook="ok", caption_instagram="ok", caption_bluesky="ok #SavannaCraft")]
     )
     app = create_app(cfg, media_analyzer=analyzer, caption_writer=writer)
     app.dependency_overrides[get_settings] = lambda: cfg

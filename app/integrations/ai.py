@@ -56,6 +56,20 @@ class GeneratedCaptionsPayload(BaseModel):
         ...,
         description="Complete Instagram caption (max 2200 chars) adhering strictly to the brand guide.",
     )
+    caption_bluesky: str = Field(
+        ...,
+        description=(
+            "Complete Bluesky post text (max 300 characters) adhering strictly to the brand guide. "
+            "Keep it short; include required hashtags when they fit."
+        ),
+    )
+    suggested_post_time: str | None = Field(
+        default=None,
+        description=(
+            "Optional ISO-8601 UTC datetime when this content should publish "
+            "(e.g. '2026-12-03T10:00:00Z'). Prefer the intent target_date when set."
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +114,11 @@ def build_brand_system_prompt(guide: BrandGuide) -> str:
         "- NEVER include any word or phrase from banned_words.\n"
         "- ALWAYS include every hashtag listed in hashtags.always in BOTH captions, and "
         "choose relevant tags from hashtags.pool.\n"
-        "- Keep Instagram captions well within 2,200 characters and Facebook captions natural.\n\n"
+        "- Keep Instagram captions well within 2,200 characters and Facebook captions natural.\n"
+        "- Keep Bluesky caption_bluesky well within 300 characters (hard limit).\n"
+        "- Optionally set suggested_post_time to an ISO-8601 UTC datetime for when this "
+        "content should publish. If post_intent includes a target date, prefer that day "
+        "around a sensible local morning/afternoon hour.\n\n"
         f"<brand_guide>\n{guide_json}\n</brand_guide>"
     )
 
@@ -124,7 +142,9 @@ def build_caption_user_prompt(
     prompt_parts = [
         f"<media_analysis>\n{analysis.strip()}\n</media_analysis>",
         f"<post_intent>\n{intent_section}\n</post_intent>",
-        "Generate distinct, engaging Facebook Page and Instagram captions for this asset.",
+        "Generate distinct, engaging Facebook Page, Instagram, and Bluesky captions for this asset.",
+        "Bluesky must stay under 300 characters.",
+        "Also provide suggested_post_time (ISO-8601 UTC) when a clear publish window fits the content.",
     ]
     if violation_feedback:
         joined = "\n".join(f"- {item}" for item in violation_feedback)

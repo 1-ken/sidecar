@@ -64,6 +64,9 @@ async def run_seed(settings: Settings | None = None) -> tuple[str, str]:
                     drive_inbox_folder_id="replace-with-drive-inbox-folder-id",
                     drive_processed_folder_id="replace-with-drive-processed-folder-id",
                     is_active=True,
+                    automation_mode="approval_required",
+                    daily_run_time=None,
+                    timezone="Africa/Nairobi",
                 )
                 session.add(brand)
                 await session.commit()

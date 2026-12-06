@@ -35,3 +35,29 @@ def test_brand_create_rejects_invalid_slug_or_whitespace_hashtag() -> None:
             voice="clear and friendly",
             hashtags={"always": ["#has space"], "pool": []},
         )
+
+
+def test_brand_create_normalizes_drive_folder_urls() -> None:
+    brand = BrandCreateRequest(
+        name="Keen Solves",
+        slug="keen-solves",
+        guide=BrandGuide(voice="clear and friendly voice"),
+        drive_inbox_folder_id=(
+            "https://drive.google.com/drive/folders/"
+            "11U1dV69sbiDskmo1svtgWfPGtoDe43bZ?usp=drive_link"
+        ),
+        drive_processed_folder_id="1ProcessedRawId",
+    )
+    assert brand.drive_inbox_folder_id == "11U1dV69sbiDskmo1svtgWfPGtoDe43bZ"
+    assert brand.drive_processed_folder_id == "1ProcessedRawId"
+
+
+def test_brand_create_rejects_placeholder_drive_folder() -> None:
+    with pytest.raises(ValidationError):
+        BrandCreateRequest(
+            name="Bad Drive",
+            slug="bad-drive",
+            guide=BrandGuide(voice="clear and friendly voice"),
+            drive_inbox_folder_id="replace-with-inbox-id",
+            drive_processed_folder_id="proc-1",
+        )

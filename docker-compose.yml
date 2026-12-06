@@ -38,10 +38,13 @@ services:
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     healthcheck:
+      # alembic upgrade + uvicorn can take >30s after recreate; start_period
+      # ignores ConnectionRefused so worker depends_on does not abort early.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health')"]
-      interval: 10s
+      interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 12
+      start_period: 60s
 
   worker:
     build: .

@@ -91,6 +91,7 @@ class VideoAwareClaudeFake:
             captions=GeneratedCaptionsPayload(
                 caption_facebook=f"Watch the morning pour at our Nairobi roastery. Visit today {tag}",
                 caption_instagram=f"Slow-motion morning pour ✨ Visit today {tag} #Nairobi",
+                caption_bluesky="Handcrafted for Nairobi #SavannaCraft",
             ),
             usage=ClaudeTokenUsage(input_tokens=300, output_tokens=90),
         )

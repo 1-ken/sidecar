@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Request, status
 
 from app.brands.schemas import (
     BrandChannelRead,
     BrandChannelsUpdateRequest,
     BrandCreateRequest,
     BrandRead,
+    BrandRunResponse,
     BrandUpdateRequest,
     PostizChannelDiscoveryItem,
 )
@@ -17,10 +18,21 @@ from app.brands.service import (
     get_brand_or_404,
     list_brands,
     list_postiz_channels_for_brand,
+    run_brand_pipeline,
     update_brand,
     upsert_brand_channels,
 )
-from app.core.deps import CurrentUser, DBSession, PageParamsDep, PostizClientDep
+from app.core.deps import (
+    CaptionWriterDep,
+    CurrentSettings,
+    CurrentUser,
+    DBSession,
+    DriveClientDep,
+    MediaAnalyzerDep,
+    NotifierDep,
+    PageParamsDep,
+    PostizClientDep,
+)
 from app.core.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/brands", tags=["brands"])
@@ -49,8 +61,9 @@ async def create_brand_route(
     _user: CurrentUser,
     session: DBSession,
     payload: BrandCreateRequest,
+    settings: CurrentSettings,
 ) -> BrandRead:
-    return await create_brand(session, payload)
+    return await create_brand(session, payload, settings=settings)
 
 
 @router.get(
@@ -116,4 +129,34 @@ async def put_brand_channels_route(
         brand_id=brand_id,
         payload=payload,
         postiz=postiz,
+    )
+
+
+@router.post(
+    "/{brand_id}/run",
+    response_model=BrandRunResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Force Drive ingest + process for one brand (counts as today's daily run)",
+)
+async def run_brand_route(
+    brand_id: uuid.UUID,
+    request: Request,
+    _user: CurrentUser,
+    drive: DriveClientDep,
+    analyzer: MediaAnalyzerDep,
+    caption_writer: CaptionWriterDep,
+    postiz: PostizClientDep,
+    notifier: NotifierDep,
+    settings: CurrentSettings,
+) -> BrandRunResponse:
+    session_maker = request.app.state.session_maker
+    return await run_brand_pipeline(
+        session_maker,
+        brand_id=brand_id,
+        drive=drive,
+        analyzer=analyzer,
+        caption_writer=caption_writer,
+        postiz=postiz,
+        notifier=notifier,
+        settings=settings,
     )

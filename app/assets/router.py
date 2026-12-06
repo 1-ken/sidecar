@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Body, Request, status
@@ -32,13 +33,16 @@ from app.assets.service import (
 )
 from app.assets.state import AssetStatus, EventLevel, Platform
 from app.core.deps import (
+    CaptionWriterDep,
     ClaudeClientDep,
     CurrentSettings,
     CurrentUser,
     DBSession,
     DriveClientDep,
+    MediaAnalyzerDep,
     NotifierDep,
     PageParamsDep,
+    PlaygroundUser,
     PostizClientDep,
 )
 from app.core.pagination import PaginatedResponse
@@ -121,7 +125,52 @@ async def approve_asset_route(
     postiz: PostizClientDep,
     payload: Annotated[ApproveAssetRequest | None, Body()] = None,
 ) -> TriggerJobResponse:
+    from sqlalchemy import select
+
+    from app.assets.intent import AssetIntent
+    from app.assets.models import Asset
+    from app.assets.scheduling import resolve_schedule_datetime
+    from app.assets.service import get_asset_or_404
+    from app.brands.models import Brand, BrandChannel
+
     effective_payload = payload or ApproveAssetRequest()
+    # Resolve next channel slot at approve time when user chose timeslot (no manual time).
+    if effective_payload.scheduled_for is None and effective_payload.use_channel_timeslot:
+        asset = await get_asset_or_404(session, asset_id)
+        brand = (
+            await session.execute(select(Brand).where(Brand.id == asset.brand_id))
+        ).scalar_one()
+        channels = list(
+            (
+                await session.execute(
+                    select(BrandChannel).where(
+                        BrandChannel.brand_id == brand.id,
+                        BrandChannel.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        # Force timeslot preference for this approval without persisting brand flag.
+        brand_for_slot = SimpleNamespace(
+            id=brand.id,
+            timezone=brand.timezone,
+            use_channel_timeslots=True,
+            channels=channels,
+        )
+        resolution = await resolve_schedule_datetime(
+            brand=brand_for_slot,  # type: ignore[arg-type]
+            intent=AssetIntent.model_validate(asset.intent or {}),
+            postiz=postiz,
+            channels=channels,
+        )
+        effective_payload = ApproveAssetRequest(
+            captions=effective_payload.captions,
+            scheduled_for=resolution.chosen,
+            use_channel_timeslot=True,
+        )
+
     approved_user_id = None if user.id == uuid.UUID(int=0) else user.id
     await approve_asset(
         session,
@@ -179,7 +228,7 @@ async def regenerate_captions_route(
     background_tasks: BackgroundTasks,
     _user: CurrentUser,
     session: DBSession,
-    claude: ClaudeClientDep,
+    caption_writer: CaptionWriterDep,
     postiz: PostizClientDep,
     notifier: NotifierDep,
     settings: CurrentSettings,
@@ -190,10 +239,11 @@ async def regenerate_captions_route(
         generate_and_store_captions_for_asset,
         session_maker,
         asset_id=asset_id,
-        claude=claude,
-        postiz=postiz if settings.approval_mode == "postiz_draft" else None,
+        caption_writer=caption_writer,
+        postiz=postiz,
         notifier=notifier,
         settings=settings,
+        force_regenerate=True,
     )
     return TriggerJobResponse(
         accepted=True,
@@ -210,10 +260,11 @@ async def retry_asset_route(
     asset_id: uuid.UUID,
     request: Request,
     background_tasks: BackgroundTasks,
-    _user: CurrentUser,
+    _user: PlaygroundUser,
     session: DBSession,
     drive: DriveClientDep,
-    claude: ClaudeClientDep,
+    analyzer: MediaAnalyzerDep,
+    caption_writer: CaptionWriterDep,
     postiz: PostizClientDep,
     notifier: NotifierDep,
     settings: CurrentSettings,
@@ -232,7 +283,8 @@ async def retry_asset_route(
             run_process_cycle,
             session_maker,
             drive=drive,
-            claude=claude,
+            analyzer=analyzer,
+            caption_writer=caption_writer,
             postiz=postiz,
             notifier=notifier,
             settings=settings,

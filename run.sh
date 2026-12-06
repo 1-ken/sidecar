@@ -9,13 +9,16 @@ usage() {
 Usage: $(basename "$0") [command]
 
 Commands:
-  up          Build and start the sidecar stack in the background (default)
-  fg          Build and start the sidecar stack in the foreground
-  down        Stop and remove the sidecar containers
-  restart     Restart the sidecar stack
-  logs [svc]  Follow logs (optionally for a specific service: api, worker, sidecar-db)
-  status      Show container status
-  help        Show this help message
+  up              Rebuild images, recreate containers, start in background (default)
+  up-logs [svc]   Same as up, then follow logs (default: all; or api / worker / sidecar-db)
+  fg              Rebuild images, recreate containers, start in foreground (logs in this terminal)
+  down            Stop and remove the sidecar containers
+  restart         Rebuild images and force-recreate the sidecar stack
+  logs [svc]      Follow logs only (optionally for api, worker, sidecar-db)
+  status          Show container status
+  help            Show this help message
+
+Build: up / up-logs / fg / restart always pass --build --force-recreate (no stale images).
 EOF
 }
 
@@ -42,12 +45,18 @@ shift || true
 case "$CMD" in
   up)
     preflight
-    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" up -d --build "$@"
+    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" up -d --build --force-recreate "$@"
     docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" ps
+    ;;
+  up-logs)
+    preflight
+    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" up -d --build --force-recreate
+    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" ps
+    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" logs -f "$@"
     ;;
   fg)
     preflight
-    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" up --build "$@"
+    docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" up --build --force-recreate "$@"
     ;;
   down)
     docker compose -f "$SIDECAR_DIR/docker-compose.yml" --project-directory "$SIDECAR_DIR" down "$@"
