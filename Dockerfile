@@ -23,7 +23,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 WORKDIR /code
 COPY --from=builder --chown=app:app /code /code
 USER app
-EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=12 \
   CMD [ "$SIDECAR_ROLE" != "api" ] || python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/api/v1/health')"
 ENTRYPOINT ["sh", "/code/scripts/docker-start.sh"]

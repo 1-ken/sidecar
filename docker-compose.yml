@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
       POSTGRES_DB: ${POSTGRES_DB:-sidecar}
     ports:
-      - "${SIDECAR_DB_PORT:-5433}:5432"
+      - "127.0.0.1:${SIDECAR_DB_PORT:-5433}:5432"
     volumes:
       - sidecar-pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -24,7 +24,7 @@ services:
     env_file:
       - .env
     ports:
-      - "${SIDECAR_API_PORT:-8000}:8000"
+      - "127.0.0.1:${SIDECAR_API_PORT:-8000}:8000"
     volumes:
       - ./secrets:/run/secrets:ro
     extra_hosts:
