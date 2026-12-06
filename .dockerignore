@@ -1,5 +1,6 @@
 .venv/
 .git/
+.github/
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
@@ -7,4 +8,10 @@
 __pycache__/
 *.py[cod]
 .env
+.env.*
+!.env.example
+secrets/
 tests/
+docs/
+deploy/
+*:Zone.Identifier

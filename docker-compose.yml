@@ -32,11 +32,11 @@ services:
     networks:
       - default
       - postiz-shared-net
+    environment:
+      SIDECAR_ROLE: api
     depends_on:
       sidecar-db:
         condition: service_healthy
-    command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     healthcheck:
       # alembic upgrade + uvicorn can take >30s after recreate; start_period
       # ignores ConnectionRefused so worker depends_on does not abort early.
@@ -64,7 +64,8 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
-    command: ["python", "-m", "app.worker.main"]
+    environment:
+      SIDECAR_ROLE: worker
 
 volumes:
   sidecar-pgdata:
